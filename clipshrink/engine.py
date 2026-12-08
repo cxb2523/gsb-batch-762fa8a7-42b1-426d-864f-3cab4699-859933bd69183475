@@ -1,6 +1,7 @@
 """Stage 3: the batch. One file at a time. Each file goes through
 search -> encode -> build -> verify -> deliver, and originals are only read."""
 import hashlib, os, shutil, threading, time
+from dataclasses import dataclass
 from pathlib import Path
 from . import config, db, encode, label, mp4graft, reports, scan, tools
 from .i18n import g
@@ -12,12 +13,14 @@ def _same_path(a, b):
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
-def _free_name(dest):
-    """The first name like `dest` with _2, _3 … that isn't taken."""
+def _free_name(dest, src=None):
+    """The first name like `dest` with _2, _3 … that isn't taken. With `src`, a name whose `.part`
+    already exists is skipped too, so an interrupted delivery's scrap can be found again under the
+    name it was heading for."""
     dest, n = Path(dest), 2
     while True:
         cand = dest.with_name(f"{dest.stem}_{n}{dest.suffix}")
-        if not cand.exists():
+        if not cand.exists() and (src is None or not os.path.exists(str(cand) + ".part")):
             return cand
         n += 1
 
@@ -52,20 +55,71 @@ def _part_files(src):
             yield Path(src).with_name(f"{Path(src).stem}{old}{ext}.part")
 
 
-def fingerprint_matches(rec):
+def _delivery_parts(rec):
+    """The .part file a delivery of this file could have left: under the name it is delivering to,
+    and under the free name it settled on when that name was already taken."""
+    if not rec.output:
+        return
+    dest = Path(rec.output)
+    yield Path(str(dest) + ".part")
+    stem, suffix = dest.stem, dest.suffix
+    n = 2
+    while n <= 20:
+        yield Path(str(dest.with_name(f"{stem}_{n}{suffix}")) + ".part")
+        n += 1
+
+
+@dataclass
+class FileStat:
+    exists: bool
+    size: int = 0
+    mtime_ns: int = 0
+
+    @property
+    def shape(self):
+        """What Windows shows in the file's properties: its size and its date."""
+        return (self.size, self.mtime_ns)
+
+
+def file_stat(path):
+    """A file's size and date, from one cheap stat call. Never reads the file's content."""
     try:
-        st = os.stat(rec.source)
-    except OSError:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return FileStat(False)
+    return FileStat(True, st.st_size, st.st_mtime_ns)
+
+
+def fingerprint_matches(rec):
+    if not rec.source:
         return False
-    return st.st_size == rec.source_size and st.st_mtime_ns == rec.source_mtime_ns
+    st = file_stat(rec.source)
+    return st.exists and st.size == rec.source_size and st.mtime_ns == rec.source_mtime_ns
 
 
 def output_intact(rec):
-    try:
-        st = os.stat(rec.output)
-    except OSError:
+    """True when the delivered file still has exactly the size and dates it was given, which
+    is what makes a finished conversion recognisable again without reading it."""
+    if not rec.output:
         return False
-    return st.st_size == rec.output_size and st.st_mtime_ns == rec.output_mtime_ns
+    st = file_stat(rec.output)
+    return st.exists and st.size == rec.output_size and st.mtime_ns == rec.output_mtime_ns
+
+
+def settle(rec):
+    """The final status of a delivered file, from what its checks found. The one place that decides
+    it, so a delivery settled now and one settled by recovery can never disagree."""
+    # A delivered record carries its verdict (0 verified, 1 below target) written before the rename.
+    # -1 only comes from a database made before that column existed, and such a record is already
+    # below_bar, which is kept as it is.
+    rec.status = "below_bar" if rec.status == "below_bar" or rec.warned == 1 else "verified"
+    return rec
+
+
+def output_carried(rec):
+    """A finished conversion to carry forward when the batch is added again: it must still be beside
+    the original with the recorded size and date, which is all that proves it is the same file."""
+    return output_intact(rec)
 
 
 class Verdict(Exception):
@@ -77,14 +131,64 @@ class Verdict(Exception):
 
 def forget_everything(db_path, work_dir):
     """Drops all file status and any half-finished work. Originals, conversions and reports stay."""
-    for r in db.read_records(db_path):
-        if r.status == "encoding":
-            for part in _part_files(r.source):
-                part.unlink(missing_ok=True)
+    clean_scraps(db_path, work_dir)
     db.clear(db_path)
+
+
+def clean_scraps(db_path, work_dir):
+    """Deletes every half-written file an interrupted run could leave behind, in the work folder
+    and beside the originals, whether or not its record still exists. Nothing finished is ever
+    matched: only .part names and work folders. Cheap, so it runs before every batch."""
     if Path(work_dir).exists():
         for d in Path(work_dir).glob("job_*"):
             shutil.rmtree(d, ignore_errors=True)
+    for r in db.read_records(db_path):
+        if not r.source:
+            continue
+        for part in _part_files(r.source):
+            part.unlink(missing_ok=True)
+        for part in _delivery_parts(r):
+            part.unlink(missing_ok=True)
+        # A delivery that clashed with an existing name writes to <name>_2.part before its record
+        # names it. Only this source can make those names, so every one of them is always a scrap.
+        for part in _free_parts(r.source):
+            part.unlink(missing_ok=True)
+
+
+def _free_parts(src):
+    """Every <name>_n.part beside the original, for each codec and size this tool can make."""
+    for codec in config.CODEC_SUFFIX:
+        for size in (None, *config.SIZE_SUFFIX):
+            base = output_path_for(src, codec, size)
+            for n in range(2, 21):
+                yield Path(str(base.with_name(f"{base.stem}_{n}{base.suffix}")) + ".part")
+
+
+def recover(db_path, work_dir):
+    """After a crash or a stop: every file that was mid-way goes back in the queue, every scrap
+    goes, and a delivery cut off between writing its record and renaming its file is settled.
+
+    Called once, before the batch starts converting, and by the app when it starts. It only
+    reads the database and the folders, never a file's content."""
+    for r in db.read_records(db_path, "encoding"):
+        r.status, r.reason = "pending", ""
+        db.save(db_path, r)
+    for r in db.read_records(db_path, "delivering"):
+        dest = Path(r.output) if r.output else None
+        st = file_stat(dest) if dest else FileStat(False)
+        if st.exists and r.output_size > 0 and st.size == r.output_size:
+            # The rename happened but the record wasn't finished: record the delivered file's date
+            # and settle it, so it is recognised as done instead of being converted again.
+            r.output_mtime_ns = st.mtime_ns
+            r.status = "delivered"
+            db.save(db_path, r)
+        else:
+            r.status, r.reason, r.output = "pending", "", ""
+            db.save(db_path, r)
+    for r in db.read_records(db_path, "delivered"):
+        settle(r)
+        db.save(db_path, r)
+    clean_scraps(db_path, work_dir)
 
 
 class Converter:
@@ -102,42 +206,47 @@ class Converter:
         self._scope = {}
         self._hints = {}
         self.replaces = {}      # original -> an earlier conversion to send to the Recycle Bin once its redo is done
-        self._recover()
+        self._recovered = False
         if only:
             self.add_files(only)
 
-    # --- queue -------------------------------------------------------------
-    def _recover(self):
-        """After a crash: anything mid-way goes back in the queue, scraps go."""
-        for r in db.read_records(self.db_path, "encoding"):
-            r.status = "pending"
-            db.save(self.db_path, r)
-            for part in _part_files(r.source):
-                part.unlink(missing_ok=True)
-        if self.work_dir.exists():
-            for d in self.work_dir.glob("job_*"):
-                shutil.rmtree(d, ignore_errors=True)
+    def _ensure_recovered(self):
+        """Recovery runs once, before any record is read, whichever order the caller uses:
+        interrupted files go back in the queue, a delivery cut off mid-way is settled, scraps go."""
+        if not self._recovered:
+            recover(self.db_path, self.work_dir)
+            self._recovered = True
 
+    # --- queue -------------------------------------------------------------
     def add_files(self, paths, redo=None):
-        """redo maps an original to the earlier conversion it is converted again to replace,
-        because it was made with other settings."""
+        """Adds files to this batch. A finished conversion is carried forward without being
+        converted again: it must still be beside the original with the recorded size and dates,
+        and its record must say the checks got through. Nothing here reads a file's content."""
+        self._ensure_recovered()
         redo = redo or {}
         for p in paths:
             p = str(Path(p).resolve() if not isinstance(p, str) else p)
-            st = os.stat(p)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue        # gone since it was chosen; nothing to convert and nothing to forget
             rec = db.get(self.db_path, p)
             old = redo.get(p)
+            self._scope[p] = True
             if old:
                 self.replaces[p] = str(old)
-            elif rec:
-                same = rec.source_size == st.st_size and rec.source_mtime_ns == st.st_mtime_ns
-                keep = same and (rec.status in ("kept_original", "failed", "pending")
-                                 or (rec.status in ("verified", "below_bar") and output_intact(rec)))
-                if keep:
-                    self._scope[p] = True
-                    continue
+                rec = None      # a redo always converts again, even if its source looks unchanged
+            elif rec and not (rec.source_size == st.st_size and rec.source_mtime_ns == st.st_mtime_ns):
+                rec = None      # its source changed since the record: start over
+            if rec and rec.status in ("kept_original", "failed", "pending"):
+                continue        # still to do, or already refused: nothing to reset
+            if rec and rec.status in db.DONE and output_carried(rec):
+                continue        # done: its output is still there with the size and date it was given
+            # Either new, changed since its record, or its conversion can no longer be found:
+            # it starts again as a fresh pending record.
             db.save(self.db_path, db.Record(source=p, source_size=st.st_size, source_mtime_ns=st.st_mtime_ns))
-            self._scope[p] = True
+            for part in _part_files(p):     # any delivery name it once aimed for is scrap now
+                part.unlink(missing_ok=True)
 
     def record(self, source):
         return db.get(self.db_path, str(source))
@@ -163,6 +272,7 @@ class Converter:
 
     # --- batch -------------------------------------------------------------
     def run(self):
+        self._ensure_recovered()
         todo = [p for p in self._scope if self.record(p).status == "pending"]
         total_bytes = sum(self.record(p).source_size for p in todo) or 1
         done_bytes = 0
@@ -187,9 +297,12 @@ class Converter:
                 try:
                     self._convert(rec, progress)
                 except encode.Stopped:
-                    rec.status = "pending"
-                    rec.reason = ""
+                    # The current file goes back in the queue and its scraps go, right now, so a
+                    # stop never leaves a .part beside the original. Finished files keep their place.
+                    rec = self.record(path) or rec
+                    rec.status, rec.reason = "pending", ""
                     db.save(self.db_path, rec)
+                    clean_scraps(self.db_path, self.work_dir)
                     self.on_event({"type": "stopped"})
                     return self._cleanup_and_summary()
                 finished.append(path)
@@ -199,10 +312,22 @@ class Converter:
                                                         batch={"started": started, "encoder": self.encoder})
                 except OSError:
                     pass    # a report that can't be written must never stop the conversions
+                # What is settled as done is already in the report, and what is still in the note
+                # counts as waiting: the title is never "Done" while a file is left for next time.
+                statuses = {s: sum(1 for p in self._scope if (self.record(p) or rec).status == s)
+                            for s in ("verified", "below_bar", "kept_original", "failed", "pending")}
+                statuses["encoding"] = sum(1 for p in self._scope if (self.record(p) or rec).status in db.IN_FLIGHT)
+                self.on_event({"type": "summary", "summary": statuses})
+                if self.gate.stop:
+                    # A stop asked for just as this file finished: report it as stopped, not done.
+                    self.on_event({"type": "stopped"})
+                    return self._cleanup_and_summary()
                 self.on_event({"type": "file_done", "path": path, "record": self.record(path)})
                 done_bytes += size
         finally:
             tools.keep_awake(False)
+        # Never leave a half-written file behind, even if the run threw.
+        clean_scraps(self.db_path, self.work_dir)
         summary = self._cleanup_and_summary()
         self.on_event({"type": "batch_done", "summary": summary})
         return summary
@@ -211,9 +336,11 @@ class Converter:
         if self.work_dir.exists():
             for d in self.work_dir.glob("job_*"):
                 shutil.rmtree(d, ignore_errors=True)
-        recs = [self.record(p) for p in self._scope]
-        return {s: sum(1 for r in recs if r.status == s)
-                for s in ("verified", "below_bar", "kept_original", "failed", "pending")}
+        recs = [r for r in (self.record(p) for p in self._scope) if r is not None]
+        counts = {s: sum(1 for r in recs if r.status == s)
+                  for s in ("verified", "below_bar", "kept_original", "failed", "pending", "encoding")}
+        counts["done"] = counts["verified"] + counts["below_bar"]
+        return counts
 
     # --- one file ----------------------------------------------------------
     def _convert(self, rec, progress):
@@ -412,6 +539,8 @@ class Converter:
         old = self.replaces.get(rec.source)     # an earlier conversion this one is made to replace
         n = 2
         while dest.exists() and not (old and _same_path(dest, old)):
+            # A half-written .part from a delivery this batch interrupted is headed for a taken name
+            # too: it is not settled as done, so it is skipped so the file lands where it was going.
             dest = dest.with_name(f"{Path(rec.source).stem}{config.output_suffix(self.codec, size)}_{n}{dest.suffix}")
             n += 1
         part = Path(str(dest) + ".part")
@@ -433,21 +562,31 @@ class Converter:
             # A redo: the earlier conversion goes to the Recycle Bin, where it can still be restored.
             from . import trash     # trash imports this module
             if not trash._send_to_recycle_bin(old) and _same_path(dest, old):
-                dest = _free_name(dest)
-        os.replace(part, dest)
-        tools.set_file_times(dest, int(st.st_ctime * 1e9), st.st_mtime_ns)
-        final = os.stat(dest)
-        made = scan.probe_file(dest)
+                dest = _free_name(dest, rec.source)
+        # Delivery, in an order a crash at any point can be recovered from. The file is given its
+        # exact name, size and dates but stays a .part until the record names it: writing the record
+        # first (status "delivering") means a crash during the rename is found and settled next time,
+        # instead of leaving an unrecorded file that looks finished.
+        tools.set_file_times(part, int(st.st_ctime * 1e9), st.st_mtime_ns)
+        final = os.stat(part)
+        made = scan.probe_file(part)    # the .part carries the final name's content, so it reads the same
         rec.codec = self.codec
         rec.target_mean, rec.target_p1 = self.quality.warn_mean, self.quality.warn_p1
         rec.source_width, rec.source_height = info.width, info.height
-        rec.output_width, rec.output_height = made.width, made.height
         rec.duration = made.duration
-        rec.status = status
+        rec.status = "delivering"
         rec.reason = reason
         rec.output = str(dest)
         rec.output_size = final.st_size
         rec.output_mtime_ns = final.st_mtime_ns
         rec.output_sha256 = digest
         rec.vmaf_mean, rec.vmaf_p1 = score.mean, score.p1
+        rec.output_width, rec.output_height = made.width, made.height
+        rec.warned = 1 if status == "below_bar" else 0
+        db.save(self.db_path, rec)       # a stop before the rename leaves only the .part, which recovery deletes
+        gate.checkpoint()
+        os.replace(part, dest)
+        rec.status = "delivered"
+        db.save(self.db_path, rec)
+        settle(rec)
         db.save(self.db_path, rec)

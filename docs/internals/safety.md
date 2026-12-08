@@ -5,7 +5,7 @@ The safety model is simple: ClipShrink never changes an original, and it never r
 ## While converting
 
 - **Originals are only read.** The conversion is written beside the original as `<name>_(h265)` or `<name>_(av1)`, with a size tag such as `_(1080p)` first if it was shrunk, plus an extension: the same for `.mp4`, `.mov` and `.m4v`, `.mp4` for `.lrv`, and `.mkv` for other types. With AV1, `.mov` also becomes `.mp4`. If that name exists, a number is added (`_(h265)_2`, and so on), so nothing is overwritten.
-- **Delivery is staged.** The file is copied to a `.part` file and renamed only when complete, then given the original's created and modified times.
+- **Delivery is staged.** The file is copied to a `.part` file, given its final size and the original's dates, and renamed only when complete. The record names the delivered file before the rename and settles it after, so a crash in between is recognised as done instead of converted twice. A `.part` from an interrupted delivery is deleted whenever the batch starts, the app opens, or the status is forgotten; no file that can't be opened is left beside an original.
 - **The original is re-checked.** If its size or modified time changed while it was being converted, the file is marked failed and nothing is delivered.
 - **Bad results are refused.** A result that is not smaller, or does not match the original, is never delivered. See [Quality](quality.md).
 - **No orphan encoders.** FFmpeg runs in a Windows Job Object that kills it if ClipShrink exits or crashes. This covers FFmpeg encode and measure runs and the mpv player, not the short ffprobe and encoder-test probes.

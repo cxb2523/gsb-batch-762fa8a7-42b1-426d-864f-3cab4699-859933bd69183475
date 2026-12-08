@@ -101,9 +101,9 @@ def test_step_two_is_see_the_savings(win):
     assert win.to_estimate.text() == "Next: see the savings  →"
 
 
-def test_version_is_1_10():
+def test_version_is_1_11():
     from pathlib import Path
     from clipshrink import config
     root = Path(__file__).resolve().parents[1]
     iss = (root / "installer" / "clipshrink.iss").read_text(encoding="utf-8-sig")
-    assert config.VERSION == "1.10" and "AppVersion=1.10\n" in iss
+    assert config.VERSION == "1.11" and "AppVersion=1.11\n" in iss

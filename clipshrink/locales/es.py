@@ -80,6 +80,9 @@ MESSAGES = {
     "Current File": "Archivo actual",
     "Current File: {name}: {stage}": "Archivo actual: {name}: {stage}",
     "Current File: none, the batch is finished": "Archivo actual: ninguno, el lote ha terminado",
+    "Current File: none, the batch was stopped": "Archivo actual: ninguno, el lote se detuvo",
+    "Stopped: {waiting} left for next time. Finished files are kept.": "Quedan {waiting} para la próxima vez. Los archivos terminados se conservan.",
+    "Stopped": "Detenido",
     "All": "Todos",
     "Completed": "Terminados",
     "Active": "En curso",
@@ -114,6 +117,7 @@ MESSAGES = {
 
     # --- Statuses
     "Working…": "Trabajando…",
+    "Finishing": "Finalizando",
     "Verified": "Verificado",
     "⚠ Below target": "⚠ Bajo el objetivo",
     "Resized": "Redimensionado",

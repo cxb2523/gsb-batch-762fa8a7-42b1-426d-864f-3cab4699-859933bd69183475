@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QTextBrowser, QVBoxLayout, QWidget)
 from . import config, db, encode, i18n, reports, scan, settings as app_settings, theme, tools, trash
 from .encode import Stopped
-from .engine import Converter, forget_everything
+from .engine import Converter, clean_scraps, forget_everything, output_carried, recover
 from .estimate import estimate_savings
 from .i18n import N_, g, in_english, ntr, num, reason, tr
 from .player import PlayerError, SideBySidePlayer
@@ -723,7 +723,7 @@ class MainWindow(QMainWindow):
         self._syncing = False
         self.conv_count = None
         self._closing = False
-        self._forget_if_finished()
+        self._recover_on_start()
         self.folder = None
         self.stage = 0
         self.action_running = False
@@ -1118,7 +1118,8 @@ class MainWindow(QMainWindow):
             rec = known.get(f.path.lower())
             ext = Path(f.path).suffix.lower()
             state = (lambda rec=rec: config.status_text(rec)) if rec and rec.source_size == f.size else words("Ready")
-            done = rec is not None and rec.status in ("verified", "below_bar") and rec.source_size == f.size
+            done = (rec is not None and rec.status in db.DONE and rec.source_size == f.size
+                    and output_carried(rec))
             beside = res.has_conversion.get(f.path)
             if beside and not done:
                 state, done = words("Already has a conversion"), True
@@ -1131,6 +1132,10 @@ class MainWindow(QMainWindow):
                     state = (lambda b=before, n=now: tr("Made with other settings ({before}). Tick it to convert "
                                                         "again with yours ({now})").format(before=describe(b, n),
                                                                                          now=describe(n, b)))
+            else:
+                # A crash can leave a half-written .part from a delivery that never finished. It is
+                # cleared when the batch starts; it is never listed as a conversion.
+                done = False
             vals = [cell(Path(f.path).name, f.path), folder_cell(f.path), size_cell(f.size),
                     cell(f"{f.width}×{f.height} {f.fps:.0f} fps", key=f.width * f.height),
                     cell(clock(f.duration), key=f.duration),
@@ -1504,6 +1509,11 @@ class MainWindow(QMainWindow):
     def start_batch(self, resume_paths=None):
         paths = resume_paths or [f.path for f in self.selected_files()]
         chosen = self.settings
+        # Before the batch reads any record: interrupted files go back in the queue, a delivery cut
+        # off mid-way is settled, and every half-written file goes. Only then is the queue built,
+        # so the table below shows the real state and finished files are never queued again.
+        recover(self.db_path, self.work_dir)
+        clean_scraps(self.db_path, self.work_dir)
         self.busy = True
         self.conv_count = None
         self.pause_btn.setEnabled(True)
@@ -1579,6 +1589,12 @@ class MainWindow(QMainWindow):
                 self._set_conv_stage(ev["path"], SHORT_STAGES[ev["stage"]])
         elif t == "file_start":
             self._set_conv_stage(ev["path"], SHORT_STAGES["search"])
+        elif t == "summary":
+            # Every file that settled is shown as it stands, so the table tells the truth even
+            # when a stop keeps the batch from reaching its natural end.
+            for rec in db.read_records(self.db_path):
+                if rec.source in self.conv_state:
+                    self._show_row(rec)
         elif t == "file_done":
             self._show_row(ev["record"])
         elif t == "paused":
@@ -1590,6 +1606,16 @@ class MainWindow(QMainWindow):
             self._batch_finished(ev["summary"])
         elif t == "stopped":
             self.busy = False
+            # The file in hand is waiting again, not finished: show it as it stands.
+            for rec in db.read_records(self.db_path):
+                if rec.source in self.conv_state and rec.status in ("pending", "encoding", "verified", "below_bar"):
+                    self._show_row(rec)
+            self.pause_btn.setEnabled(False)
+            self.conv_back.setEnabled(True)
+            self.live(self.file_lab, N_("Current File: none, the batch was stopped"))
+            self.live(self.conv_cards["Time Remaining"], N_("Stopped"))
+            self.live(self.overall_lab, lambda: tr("Stopped: {waiting} left for next time. Finished files are kept.").format(
+                waiting=sum(1 for r in db.read_records(self.db_path) if r.status in ("pending", "encoding"))))
 
     def toggle_pause(self):
         if self.converter.is_paused:
@@ -1626,13 +1652,28 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, tr("The batch stopped"),
                             reason(msg) + "\n\n" + tr("Files already verified are safe. Reopen the app to continue."))
 
+    def _is_unfinished(self, rec):
+        return rec.status in ("pending", "encoding", "delivering") and os.path.exists(rec.source)
+
     def _unfinished(self):
-        return [r for r in db.read_records(self.db_path) if r.status in ("pending", "encoding") and os.path.exists(r.source)]
+        return [r for r in db.read_records(self.db_path) if self._is_unfinished(r)]
+
+    def _recover_on_start(self):
+        """On every launch: set right whatever an interrupted run left, and clear every scrap beside
+        the originals or in the work folder. With no unfinished batch left, the file status is
+        forgotten too: it is only kept while a batch still has work to do."""
+        if self._unfinished():
+            recover(self.db_path, self.work_dir)
+        else:
+            forget_everything(self.db_path, self.work_dir)
 
     def _forget_if_finished(self):
         """Files are only remembered while a batch is unfinished, for crash recovery."""
         if not self._unfinished():
+            # Clear and forget in one step, so no scrap can be left behind with the records gone.
             forget_everything(self.db_path, self.work_dir)
+        else:
+            recover(self.db_path, self.work_dir)
 
     def start_over(self):
         """Forget every file and go back to an empty step 1. Files and reports aren't touched."""
@@ -1673,9 +1714,10 @@ class MainWindow(QMainWindow):
             "{n} videos from your last batch are not finished. Files already verified will not be converted again. "
             "Continue now?", len(left)).format(n=len(left)))
         if ans == QMessageBox.Yes:
-            self.go(2)
+            self.go(2)      # recover() runs in start_batch; the conversion page shows the whole truth
             self.start_batch([r.source for r in left])
         else:
+            # Decline: forget the batch and clear every scrap, including a delivery left in flight.
             forget_everything(self.db_path, self.work_dir)
 
     # --- stage 4 ----------------------------------------------------------

@@ -36,7 +36,7 @@ Conversions made before version 1.5 keep their `_H265` or `_AV1` names.
 
 The result gets the original's creation and modified dates.
 
-While a file is being copied into place it has the extra ending `.part`, so a half-written file is never mistaken for a finished one. When the copy finishes, the file is renamed to its final name; a leftover `.part` file is deleted if you stop or after a crash. Everything else ClipShrink needs while working goes in its own folder, `%LOCALAPPDATA%\ClipShrink\work`, which is emptied afterwards. See [Settings and data](settings-and-data.md).
+While a file is being copied into place it has the extra ending `.part`, so a half-written file is never mistaken for a finished one. The file is given its final size and the original's dates, then renamed to its final name in one step; if you stop or the app is closed at any point, every `.part` is deleted the next time the batch starts, so no file that can't be opened is left beside your originals. Everything else ClipShrink needs while working goes in its own folder, `%LOCALAPPDATA%\ClipShrink\work`, which is emptied afterwards. See [Settings and data](settings-and-data.md).
 
 ## Graphics card or processor
 

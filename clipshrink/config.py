@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from .i18n import N_, g, tr
 
 APP_NAME = "ClipShrink"
-VERSION = "1.10"
+VERSION = "1.11"
 PROJECT_URL = "https://github.com/tophe323/ClipShrink"
 DOCS_URL = "https://tophe323.github.io/ClipShrink/"
 KOFI_URL = "https://ko-fi.com/tophe323"
@@ -15,6 +15,8 @@ SAMPLE_MARGIN = 0.5      # test encodes must clear the target by this much
 STATUS_TEXT = {      # English; shown through tr()
     "pending": N_("Waiting"),
     "encoding": N_("Working…"),
+    "delivering": N_("Finishing"),
+    "delivered": N_("Finishing"),
     "verified": N_("Verified"),
     "below_bar": N_("⚠ Below target"),
     "resized": N_("Resized"),

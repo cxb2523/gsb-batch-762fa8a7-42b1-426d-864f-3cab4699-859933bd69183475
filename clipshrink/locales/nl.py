@@ -80,6 +80,9 @@ MESSAGES = {
     "Current File": "Huidig bestand",
     "Current File: {name}: {stage}": "Huidig bestand: {name}: {stage}",
     "Current File: none, the batch is finished": "Huidig bestand: geen, de reeks is klaar",
+    "Current File: none, the batch was stopped": "Huidig bestand: geen, de reeks is gestopt",
+    "Stopped: {waiting} left for next time. Finished files are kept.": "{waiting} blijven voor de volgende keer. Afgeronde bestanden blijven bewaard.",
+    "Stopped": "Gestopt",
     "All": "Alle",
     "Completed": "Klaar",
     "Active": "Bezig",
@@ -114,6 +117,7 @@ MESSAGES = {
 
     # --- Statuses
     "Working…": "Bezig…",
+    "Finishing": "Afronden",
     "Verified": "Gecontroleerd",
     "⚠ Below target": "⚠ Onder het doel",
     "Resized": "Verkleind",

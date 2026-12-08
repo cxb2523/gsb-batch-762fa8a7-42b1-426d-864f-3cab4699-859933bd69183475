@@ -7,11 +7,16 @@ from pathlib import Path
 
 _COLS = ["source", "status", "reason", "source_size", "source_mtime_ns", "output", "output_size", "output_mtime_ns",
          "output_sha256", "vmaf_mean", "vmaf_p1", "encoder", "quality", "encode_runs", "updated", "codec", "source_width",
-         "source_height", "output_width", "output_height", "duration", "target_mean", "target_p1", "started", "finished"]
+         "source_height", "output_width", "output_height", "duration", "target_mean", "target_p1", "started", "finished",
+         "warned"]
 _ADDED = {"codec": "TEXT DEFAULT ''", "source_width": "INT DEFAULT 0", "source_height": "INT DEFAULT 0",
           "output_width": "INT DEFAULT 0", "output_height": "INT DEFAULT 0", "duration": "REAL DEFAULT 0",
           "target_mean": "REAL DEFAULT 0", "target_p1": "REAL DEFAULT 0", "started": "REAL DEFAULT 0",
-          "finished": "REAL DEFAULT 0"}
+          "finished": "REAL DEFAULT 0", "warned": "INT DEFAULT -1"}
+# Statuses that mean an interrupted delivery, which recovery can finish or undo. See engine.recover.
+IN_FLIGHT = ("delivering", "delivered")
+# The statuses whose finished output is carried forward when the batch is added again.
+DONE = ("verified", "below_bar")
 
 
 @dataclass
@@ -41,6 +46,7 @@ class Record:
     target_p1: float = 0.0
     started: float = 0.0        # when its conversion began and ended, as time.time()
     finished: float = 0.0
+    warned: int = -1            # 1 below the target, 0 met it, -1 unknown. Settled during delivery
 
     @property
     def warn_mean(self):
@@ -72,7 +78,7 @@ def _prepare(c):
         vmaf_mean REAL, vmaf_p1 REAL, encoder TEXT, quality REAL, encode_runs INT, updated REAL, codec TEXT DEFAULT '',
         source_width INT DEFAULT 0, source_height INT DEFAULT 0, output_width INT DEFAULT 0, output_height INT DEFAULT 0,
         duration REAL DEFAULT 0, target_mean REAL DEFAULT 0, target_p1 REAL DEFAULT 0, started REAL DEFAULT 0,
-        finished REAL DEFAULT 0)""")
+        finished REAL DEFAULT 0, warned INT DEFAULT -1)""")
     have = {row[1] for row in c.execute("PRAGMA table_info(files)")}
     for name, kind in _ADDED.items():       # older databases gain the new columns
         if name not in have:

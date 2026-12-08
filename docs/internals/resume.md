@@ -12,20 +12,26 @@ Closing the window while converting asks "Stop converting?". If you confirm, the
 
 ## Crash recovery
 
-FFmpeg runs inside a Windows Job Object that kills it if ClipShrink dies, so no encoder is left running. The next time a conversion starts, recovery does three things: records marked `encoding` go back to `pending`, the `.part` file beside the original is deleted, and every `work\job_*` folder is deleted. The interrupted file restarts from the beginning; no half-finished encode is reused.
+FFmpeg runs inside a Windows Job Object that kills it if ClipShrink dies, so no encoder is left running. The next time a conversion starts, recovery settles everything an interruption could have left, before a single file is queued:
 
-In the app, shortly after launch it looks for records that are `pending` or `encoding` whose source still exists. If it finds any, it asks "Continue where you left off?". Nothing resumes without a Yes. If you decline, ClipShrink forgets the batch and clears its scraps.
+- records marked `encoding` go back to `pending`;
+- a delivery caught between writing its record and renaming its `.part` is settled: if the file arrived at its final name it is recorded as done, otherwise the file goes back to `pending` and its `.part` is deleted;
+- every `.part` beside every original goes, under every name this tool can give a conversion, including the `_2`, `_3` names a delivery uses when the plain name is taken;
+- every `work\job_*` folder goes.
+
+The interrupted file restarts from the beginning; no half-finished encode is reused. Nothing finished is touched: what makes a file done is its record plus the file's size and date, so recovery never has to read a file.
+
+In the app, recovery runs as the window opens, before the "Continue where you left off?" question is even asked, so the folder is clean and the file count right before you answer. It looks for records that are `pending`, `encoding` or `delivering` whose source still exists. If it finds any, it asks "Continue where you left off?". Nothing resumes without a Yes. If you decline, ClipShrink forgets the batch and clears its scraps.
 
 ```mermaid
 flowchart TD
-    A["App starts"] --> B{"Pending or encoding files whose source exists?"}
-    B -- no --> Q
-    Z["Normal start"]
-    B -- yes --> C["Continue where you left off?"]
-    C -- No --> Q["Forget everything, clear scraps"]
+    A["App starts"] --> B["Recover: encoding to pending, settle deliveries, delete every .part and work folder"]
+    B --> C{"Pending or encoding files whose source exists?"}
+    C -- no --> Z["Normal start"]
+    C -- yes --> D["Continue where you left off?"]
+    D -- No --> Q["Forget everything, clear scraps"]
     Q --> Z
-    C -- Yes --> D["Recover: encoding to pending, delete .part and work folders"]
-    D --> E["Compare size and modified time of each source with its record"]
+    D -- Yes --> E["Compare size and modified time of each source with its record"]
     E --> F{"Source changed?"}
     F -- no --> G["Keep pending record"]
     F -- yes --> I["Replace with new pending record"]
@@ -33,6 +39,21 @@ flowchart TD
     I --> J
     J -. "crash or stop" .-> A
 ```
+
+## Delivery, step by step
+
+The moment a file could be lost is the delivery: the checked file is copied beside the original under `.part`, labelled, hashed, and only then renamed. The steps are ordered so a crash at any point can be told apart from a crash at any other:
+
+1. The `.part` file is written, given its final name's size and the original's dates.
+2. The record is saved as `delivering`, with its output name, size and dates, and whether the result met the target. A stop is honoured before the rename, leaving only the `.part`.
+3. The `.part` is renamed to its final name in one step (`os.replace`, Windows' atomic `MoveFileEx`).
+4. The record is saved as `delivered`, then settled as `verified` or `below_bar`.
+
+Recovery reads the step the record stopped at and the folder together. A `delivering` record whose output is already at its final name is settled as done; one whose output is missing starts again. A `delivered` record is settled straight away. Either way, no finished file is ever converted twice and no half-written file survives.
+
+## Stopping
+
+Stopping a file puts it back in the queue immediately, clears its scraps, and keeps every finished file and its place in the batch report. A stop that lands after a file finished but before the next one began is reported as a stop too, so the app never says "Done" while files are still waiting.
 
 ## When files are forgotten
 
@@ -43,9 +64,11 @@ Remembered status goes stale the moment someone changes files outside the app, s
 - you decline "Continue where you left off?";
 - the app starts and finds no unfinished batch, for example after a crash on step 4.
 
-An unfinished batch is the one thing kept, so crash recovery works. Reports are separate and always stay.
+An unfinished batch is the one thing kept, so crash recovery works. Reports are separate and always stay. Whenever the status is dropped, every scrap is cleared in the same step, so nothing half-written outlives the record that would let recovery find it.
 
 Whether a file is already done is decided from the folder. A scan treats an H.264 file as "Already has a conversion" if a real H.265 or AV1 file sits beside it with the same name and a tag such as `_(h265)`, `_(1080p)_(h265)`, `_(h265)_2` or the older `_H265`. A name alone isn't enough, because the file's format is checked too. From 1.9, a conversion's label (see `label.py`) also names its original, so a renamed conversion is still matched, and the scan compares the label's target, format and picture size with the settings in use to offer a redo.
+
+Restarting is quick whatever the batch's size. A file counts as done from its record and one `stat` call on the delivered file (its size and date), never by reading it or probing it: a batch of dozens of files reopens in well under a second beyond the database read, and only the files that still need work are converted.
 
 ## The state database
 
@@ -55,6 +78,7 @@ The file is `%LOCALAPPDATA%\ClipShrink\state.db`, a SQLite database in WAL mode 
 |---|---|
 | `pending` | Waiting |
 | `encoding` | Working… |
+| `delivering` / `delivered` | Finishing (only while a delivery is under way) |
 | `verified` | Verified |
 | `below_bar` | Below target (with a warning sign) |
 | `kept_original` | Original kept |

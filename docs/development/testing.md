@@ -34,6 +34,7 @@ Every clip there is converted with every available encoder, and all must pass. W
 | `test_quality.py` | Conversion quality for each generated clip and each encoder; the real clip; self-guards on the test itself |
 | `test_failures.py` | Below-target conversions flagged with the original untouched; larger results and encoder failures keep the original; a failure does not stop the batch; no temp files beside originals; H.265 input refused |
 | `test_resume.py` | Crash and resume with a real process kill; requeue when output vanished or source changed; pause and resume |
+| `test_resume_chain.py` | The start–stop–restart chain on a real batch: repeated stops that leave finished files untouched and no scraps, a hard crash between files, a crash before and after the rename in delivery, scraps without a record, and a restart that never reads a finished file again |
 | `test_delete.py` | Explicit confirmation, Recycle Bin, refusal for unknown, pending, failed or kept files, extra confirmation for below-target, rename rules |
 | `test_reports.py` | Automatic report per batch, reports stay when files are forgotten, no overwrite, formula-injection safety |
 | `test_interface.py` | Qt interface checks run offscreen: theme, tick boxes, skipped H.265 rows, version in title, sorting, Select All/Recommended, warning sign, About, progress bars |

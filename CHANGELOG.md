@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.11 - 2026-12-09
+
+### Fixed
+- **A stop or crash between files no longer leaves the app saying "Done" while files are still waiting.** A stop asked for just after a file finished is now reported as a stop, and the Convert page shows every finished file as it stands, with the file still waiting shown as waiting.
+- **No half-written file is left beside an original.** Every `.part` a delivery can leave, under every name the tool can give a conversion (including `_2`, `_3`), is deleted when the batch starts, when the app opens, and when the status is forgotten. Previously only a stop and a crash at one narrow moment cleared them, so a `.part` could survive a restart and look like a conversion to some tools.
+- **A crash at the moment of delivery no longer loses or repeats a file.** The record is written before the rename and settled after it, so recovery settles a file that reached its final name as done, and restarts one that didn't. Before, the record still said "Working…" and the finished file was either left unrecorded or the file was converted again.
+- **Recovery runs before the "Continue where you left off?" question**, so the folder and the file counts are already right when you answer, and the conversion page it opens shows the true state.
+
+### Changed
+- **Restarting never reads a finished file again.** A file counts as done from its record and one `stat` call (its size and date), not from reading or probing it, so reopening a batch of dozens of files takes well under a second beyond reading the database.
+
 ## 1.10 - 2026-12-07
 
 ### Added
