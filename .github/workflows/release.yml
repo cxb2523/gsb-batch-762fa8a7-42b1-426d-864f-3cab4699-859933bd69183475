@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    tags:
+      - 'v*'
+  # Publish a tag that is already pushed, with this file as it is now --
+  # re-running a failed run would use the workflow as it was at the tag.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag to release, e.g. v-audio-0.2.0
+        required: true
+
+permissions:
+  # Creating the GitHub release.
+  contents: write
+  # npm trusted publishing: the job proves to npm, through GitHub's OIDC
+  # token, that it is this workflow in this repository. No npm token needed.
+  id-token: write
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2.0.2
+
+      - name: Setup Pantry
+        uses: home-lang/pantry/packages/action@main
+
+      - name: Install Dependencies
+        run: bun install
+
+      - name: Build packages
+        run: bun run build
+
+      - name: Publish to npm
+        run: pantry publish --npm --access public './packages/*' '.'
+        env:
+          # Used only for a package with no trusted publisher yet; OIDC is tried first.
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Create GitHub release
+        run: bunx changelogithub --to ${{ inputs.tag || github.ref_name }}
+        env:
+          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+
+      - name: Attach Binaries
+        uses: stacksjs/action-releaser@v1.2.9
+        with:
+          files: |
+            bin/audiox-linux-x64.zip
+            bin/audiox-linux-arm64.zip
+            bin/audiox-windows-x64.zip
+            bin/audiox-darwin-x64.zip
+            bin/audiox-darwin-arm64.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

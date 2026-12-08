@@ -1,0 +1,67 @@
+{
+  "name": "ts-audio-monorepo",
+  "type": "module",
+  "version": "0.2.1",
+  "private": true,
+  "description": "Zero-dependency TypeScript audio toolkit for modern media workflows.",
+  "author": "Chris Breuer <chris@stacksjs.org>",
+  "license": "MIT",
+  "homepage": "https://github.com/stacksjs/ts-audio",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/stacksjs/ts-audio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/stacksjs/ts-audio/issues"
+  },
+  "keywords": [
+    "audio",
+    "mp3",
+    "wav",
+    "aac",
+    "flac",
+    "ogg",
+    "opus",
+    "vorbis",
+    "codec",
+    "demuxer",
+    "muxer",
+    "typescript",
+    "zero-dependency"
+  ],
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "bun run build:packages",
+    "build:packages": "bun run --filter '*' build",
+    "fresh": "bunx rimraf node_modules/ bun.lock && bun i",
+    "test": "bun test",
+    "lint": "bunx --bun pickier .",
+    "lint:fix": "bunx --bun pickier . --fix",
+    "format": "bunx --bun pickier . --format",
+    "format:fix": "bunx --bun pickier . --format --write",
+    "changelog": "bunx @stacksjs/logsmith --verbose",
+    "changelog:generate": "bunx @stacksjs/logsmith --output CHANGELOG.md",
+    "release": "bunx --bun @stacksjs/bumpx prompt --recursive",
+    "typecheck": "bunx tsc --noEmit",
+    "dev:docs": "bun --bun bunpress dev docs",
+    "build:docs": "bun --bun bunpress build docs",
+    "deploy:docs": "bun --bun bunpress deploy docs",
+    "preview:docs": "bun --bun bunpress preview docs",
+    "release:patch": "bunx --bun @stacksjs/bumpx patch --recursive --commit --tag --tag-name v-audio-{version} --push --yes",
+    "release:minor": "bunx --bun @stacksjs/bumpx minor --recursive --commit --tag --tag-name v-audio-{version} --push --yes"
+  },
+  "devDependencies": {
+    "@stacksjs/bunpress": "^0.2.35",
+    "better-dx": "^0.2.40"
+  },
+  "git-hooks": {
+    "pre-commit": {
+      "staged-lint": {
+        "*.{js,ts,json,yaml,yml,md}": "bunx --bun pickier --fix"
+      }
+    },
+    "commit-msg": "bunx gitlint --edit .git/COMMIT_EDITMSG"
+  }
+}
