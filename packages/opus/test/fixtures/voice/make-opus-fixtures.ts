@@ -13,8 +13,9 @@
  */
 
 import { opusFrameSamples, parseOpusPacket } from '../../../src/opus-decoder'
+import { fileURLToPath } from 'node:url'
 
-const here = new URL('.', import.meta.url).pathname
+const here = fileURLToPath(new URL('.', import.meta.url))
 
 async function run(...command: string[]): Promise<void> {
   const proc = Bun.spawn(command, { stdout: 'ignore', stderr: 'pipe' })

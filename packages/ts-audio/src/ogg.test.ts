@@ -7,8 +7,9 @@ import { decodeAudio, decodeAudioPackets } from './audio-decode'
 import { Conversion } from './conversion'
 import { createInput } from './input'
 import { Output } from './output'
+import { fileURLToPath } from 'node:url'
 
-const root = new URL('../../', import.meta.url).pathname
+const root = fileURLToPath(new URL('../../', import.meta.url))
 const vorbis = ['high', 'low', 'mono', 'stereo'].map(name => `${root}vorbis/test/fixtures/voice/voice-vorbis-${name}.ogg`)
 const opus = ['celt', 'hybrid', 'silk'].map(name => `${root}opus/test/fixtures/voice/voice-opus-${name}.opus`)
 // Made by libFLAC: flac --ogg --serial-number=1 -8 voice-flac-mono.flac

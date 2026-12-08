@@ -3,8 +3,9 @@ import { Conversion, createInput, Output } from '@ts-audio/core'
 import { decodeFlacFile, readFlacFrames, readFlacMetadata } from './flac-audio'
 import { parseFlacFrameHeader } from './flac-decoder'
 import { FlacOutputFormat } from './index'
+import { fileURLToPath } from 'node:url'
 
-const fixture = (name: string): string => new URL(`../test/fixtures/voice/${name}`, import.meta.url).pathname
+const fixture = (name: string): string => fileURLToPath(new URL(`../test/fixtures/voice/${name}`, import.meta.url))
 const hex = (data: Uint8Array): string => Buffer.from(data).toString('hex')
 
 async function remux(name: string, options: { startTime?: number, endTime?: number } = {}): Promise<Uint8Array> {

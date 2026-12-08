@@ -4,8 +4,9 @@ import { VorbisDecodeError } from './vorbis-bitstream'
 import { VorbisDecoder } from './vorbis-decoder'
 import { isVorbisIdentification, parseVorbisIdentification, parseVorbisSetup } from './vorbis-setup'
 import { createVorbisDecoder, decodeOggVorbis, isOggVorbis, readOggPackets } from './vorbis-audio'
+import { fileURLToPath } from 'node:url'
 
-const fixture = (name: string): string => new URL(`../test/fixtures/voice/${name}`, import.meta.url).pathname
+const fixture = (name: string): string => fileURLToPath(new URL(`../test/fixtures/voice/${name}`, import.meta.url))
 const bytes = async (name: string): Promise<Uint8Array> => new Uint8Array(await Bun.file(fixture(name)).arrayBuffer())
 
 /** Signal to error of `actual` against `expected`, over every channel, in dB. */
@@ -84,7 +85,7 @@ describe('Vorbis', () => {
   test('tells an Ogg Vorbis file from anything else', async () => {
     expect(isOggVorbis(await bytes('voice-vorbis-mono.ogg'))).toBe(true)
     // An Ogg file, but an Opus one.
-    expect(isOggVorbis(new Uint8Array(await Bun.file(new URL('../../opus/test/fixtures/voice/voice-opus-silk.opus', import.meta.url).pathname).arrayBuffer()))).toBe(false)
+    expect(isOggVorbis(new Uint8Array(await Bun.file(fileURLToPath(new URL('../../opus/test/fixtures/voice/voice-opus-silk.opus', import.meta.url))).arrayBuffer()))).toBe(false)
     expect(isOggVorbis(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0]))).toBe(false)
     expect(isOggVorbis(new Uint8Array(0))).toBe(false)
   })

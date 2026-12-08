@@ -1,11 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { decodeAudio } from './audio-decode'
 import { decodeWav } from './audio-samples'
 import { createInput } from './input'
+import { fileURLToPath } from 'node:url'
 
-const here = new URL('../', import.meta.url).pathname
-const root = new URL('../../', import.meta.url).pathname
+const here = fileURLToPath(new URL('../', import.meta.url))
+const root = fileURLToPath(new URL('../../', import.meta.url))
 const cli = `${here}bin/cli.ts`
 const flac = `${root}flac/test/fixtures/voice/voice-flac-mono.flac`
 const opus = `${root}opus/test/fixtures/voice/voice-opus-celt.opus`
@@ -13,10 +17,10 @@ const mp3 = `${root}mp3/test/fixtures/voice/voice-mp3-vbr.mp3`
 
 let dir = ''
 beforeAll(async () => {
-  dir = (await Bun.$`mktemp -d`.text()).trim()
+  dir = await mkdtemp(join(tmpdir(), 'ts-audio-cli-'))
 })
 afterAll(async () => {
-  await Bun.$`rm -rf ${dir}`
+  await rm(dir, { recursive: true, force: true })
 })
 
 /** Runs the command as a user would, and what it said. */

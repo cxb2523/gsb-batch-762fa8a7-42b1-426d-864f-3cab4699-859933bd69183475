@@ -9,8 +9,9 @@ import { Conversion } from './conversion'
 import { createInput } from './input'
 import { Output } from './output'
 import { encodeRiffInfo, encodeVorbisComment } from './tags'
+import { fileURLToPath } from 'node:url'
 
-const root = new URL('../../', import.meta.url).pathname
+const root = fileURLToPath(new URL('../../', import.meta.url))
 const voice = {
   wav: `${root}ts-audio/test/fixtures/voice/speech-s16-22k-mono.wav`,
   // Tagged by its encoder: title "Voice note", artist "ts-videos".

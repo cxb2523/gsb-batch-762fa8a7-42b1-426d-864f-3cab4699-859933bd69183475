@@ -4,8 +4,9 @@ import { decodeAudio, decodeAudioPackets } from './audio-decode'
 import { Conversion } from './conversion'
 import { createInput } from './input'
 import { Output } from './output'
+import { fileURLToPath } from 'node:url'
 
-const root = new URL('../../', import.meta.url).pathname
+const root = fileURLToPath(new URL('../../', import.meta.url))
 const voice = (name: string): string => `${root}mp3/test/fixtures/voice/voice-mp3-${name}.mp3`
 // joint, mono and vbr carry LAME's tag; 8k and lsf were written without one.
 const fixtures = ['joint', 'mono', 'vbr', '8k', 'lsf'].map(voice).concat(`${root}ts-audio/test/fixtures/tone.mp3`)

@@ -19,8 +19,9 @@
  */
 
 import { decodeWav } from '@ts-audio/core'
+import { fileURLToPath } from 'node:url'
 
-const here = new URL('.', import.meta.url).pathname
+const here = fileURLToPath(new URL('.', import.meta.url))
 
 async function run(...command: string[]): Promise<string> {
   const proc = Bun.spawn(command, { stdout: 'pipe', stderr: 'pipe' })

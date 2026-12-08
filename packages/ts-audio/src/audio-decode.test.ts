@@ -14,8 +14,9 @@ import {
   resampleAudio,
   UnsupportedAudioCodecError,
 } from './audio-decode'
+import { fileURLToPath } from 'node:url'
 
-const fixture = (path: string): string => new URL(`../test/fixtures/${path}`, import.meta.url).pathname
+const fixture = (path: string): string => fileURLToPath(new URL(`../test/fixtures/${path}`, import.meta.url))
 
 function sine(frequency: number, sampleRate: number, seconds: number, amplitude = 0.5): Float32Array {
   const samples = new Float32Array(Math.round(sampleRate * seconds))

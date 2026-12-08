@@ -9,8 +9,9 @@ import { decodeWav, encodeWav } from './audio-samples'
 import { Conversion, convert } from './conversion'
 import { createInput } from './input'
 import { Output } from './output'
+import { fileURLToPath } from 'node:url'
 
-const root = new URL('../../', import.meta.url).pathname
+const root = fileURLToPath(new URL('../../', import.meta.url))
 const voice = {
   wav: `${root}ts-audio/test/fixtures/voice/speech-s16-22k-mono.wav`,
   mp3: `${root}mp3/test/fixtures/voice/voice-mp3-joint.mp3`,

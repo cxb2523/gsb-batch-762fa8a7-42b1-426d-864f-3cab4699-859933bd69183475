@@ -18,9 +18,28 @@ Each planned output is produced the cheapest way it can be: an output marked
 `copy` goes through `Conversion`, which just repackages the packets, and one
 marked `transcode` goes through WebCodecs.
 
-It calls `assertAudioPlanExecutable` first, so a plan containing something this
-runtime cannot encode fails before any work is done rather than part-way
-through.
+It calls `assertAudioPlanExecutable` first, then pre-flights the whole
+batch against this machine — every output's container and codec, and a
+native decoder and encoder for every transcode — so one target the
+runtime cannot produce fails the batch before a packet is read or a byte
+is written, rather than part-way through.
+
+## Delivering the files
+
+`deliverAudioDerivatives` writes the batch to disk all at once: every
+derivative is made in memory first, then each file is written beside its
+final name and moved into place. A refused, failed or cancelled batch
+leaves nothing on disk, and re-running the same input lands the same
+bytes.
+
+```ts
+import { buildAudioDeliveryPlan, deliverAudioDerivatives } from '@ts-audio/core'
+
+const files = await deliverAudioDerivatives('song.aac', plan, {
+  paths: output => `out/song.${output.extension}`,
+  signal: controller.signal,
+})
+```
 
 ## Options
 
@@ -37,7 +56,9 @@ await generateAudioDerivatives(source, plan, {
   a stream can only be read once, so each derivative needs its own. Passing one
   for buffer and file sources is optional.
 - `outputFactory` lets you target files instead of buffers.
-- `signal` is checked between derivatives.
+- `signal` is checked between derivatives and during each one; an abort
+  ends the run promptly, and every input is closed on every exit, so a
+  cancelled or failed batch holds nothing open.
 
 ## Encoding with WebCodecs
 

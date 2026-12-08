@@ -3,8 +3,9 @@ import { describe, expect, test } from 'bun:test'
 import { crc16Flac, crc8Flac, decodeAudio, decodeAudioPackets } from '@ts-audio/core'
 import { FlacDecodeError, FlacDecoder, flacMd5Bytes, parseFlacFrameHeader, parseFlacStreamInfo } from './flac-decoder'
 import { createFlacDecoder, decodeFlacFile, isFlac, readFlacFrames, readFlacMetadata, streamInfoFromDescription } from './flac-audio'
+import { fileURLToPath } from 'node:url'
 
-const fixture = (name: string): string => new URL(`../test/fixtures/voice/${name}`, import.meta.url).pathname
+const fixture = (name: string): string => fileURLToPath(new URL(`../test/fixtures/voice/${name}`, import.meta.url))
 const bytes = async (name: string): Promise<Uint8Array> => new Uint8Array(await Bun.file(fixture(name)).arrayBuffer())
 
 /** Every FLAC stream states an MD5 of its own unencoded audio; this is that check. */

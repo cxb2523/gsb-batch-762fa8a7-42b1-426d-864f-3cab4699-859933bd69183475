@@ -5,11 +5,20 @@
 import type { Target, BufferTarget as BufferTargetType, FileTarget, StreamTarget } from './types'
 
 /**
+ * A Windows drive path taken from a URL's `pathname` keeps the URL's
+ * leading slash (`/D:/...`), which no file API here can open. Recognise
+ * that shape and drop the slash, rather than fail on a path plainly meant.
+ */
+function normalizeFilePath(path: string): string {
+  return /^\/[A-Za-z]:[/\\]/.test(path) ? path.slice(1) : path
+}
+
+/**
  * Create a target from various output types
  */
 export function createTarget(output: string | Target): Target {
   if (typeof output === 'string') {
-    return { type: 'file', path: output }
+    return { type: 'file', path: normalizeFilePath(output) }
   }
   return output
 }
@@ -25,7 +34,7 @@ export function bufferTarget(): BufferTargetType {
  * Create a file target
  */
 export function fileTarget(path: string): FileTarget {
-  return { type: 'file', path }
+  return { type: 'file', path: normalizeFilePath(path) }
 }
 
 /**

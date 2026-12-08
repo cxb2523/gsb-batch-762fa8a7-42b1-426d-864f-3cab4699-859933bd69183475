@@ -3,8 +3,9 @@ import { describe, expect, test } from 'bun:test'
 import { createSource, decodeAudio, decodeAudioToWav, decodeWav, imdct, Input, resampleAudio } from '@ts-audio/core'
 import { AacInputFormat } from './index'
 import { AacDecodeError, createAacDecoder } from './aac-decoder'
+import { fileURLToPath } from 'node:url'
 
-const fixture = (path: string): string => new URL(`../test/fixtures/voice/${path}`, import.meta.url).pathname
+const fixture = (path: string): string => fileURLToPath(new URL(`../test/fixtures/voice/${path}`, import.meta.url))
 
 /** Signal to error, in decibels, of `actual` against `expected`, over every channel. */
 function snr(expected: Float32Array[], actual: Float32Array[]): number {

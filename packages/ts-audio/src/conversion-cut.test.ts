@@ -9,8 +9,9 @@ import { decodeAudio } from './audio-decode'
 import { Conversion } from './conversion'
 import { createInput } from './input'
 import { Output } from './output'
+import { fileURLToPath } from 'node:url'
 
-const root = new URL('../../', import.meta.url).pathname
+const root = fileURLToPath(new URL('../../', import.meta.url))
 const wav = `${root}ts-audio/test/fixtures/voice/speech-s16-22k-mono.wav`
 const flac = `${root}flac/test/fixtures/voice/voice-flac-stereo.flac`
 

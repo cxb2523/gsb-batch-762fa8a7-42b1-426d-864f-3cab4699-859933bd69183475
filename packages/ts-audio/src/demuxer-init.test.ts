@@ -3,8 +3,9 @@ import { describe, expect, it } from 'bun:test'
 import { FlacInputFormat } from '@ts-audio/flac'
 import { Demuxer } from './demuxer'
 import { createSource } from './source'
+import { fileURLToPath } from 'node:url'
 
-const fixture = (name: string): string => new URL(`../test/fixtures/${name}`, import.meta.url).pathname
+const fixture = (name: string): string => fileURLToPath(new URL(`../test/fixtures/${name}`, import.meta.url))
 
 /**
  * A demuxer whose parsing waits on a gate, so a second caller can be made to

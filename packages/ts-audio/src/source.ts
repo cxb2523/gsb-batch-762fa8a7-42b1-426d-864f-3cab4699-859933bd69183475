@@ -5,6 +5,15 @@
 import type { Source, BufferSource, FileSource, UrlSource, StreamSource } from './types'
 
 /**
+ * A Windows drive path taken from a URL's `pathname` keeps the URL's
+ * leading slash (`/D:/...`), which no file API here can open. Recognise
+ * that shape and drop the slash, rather than fail on a path plainly meant.
+ */
+function normalizeFilePath(path: string): string {
+  return /^\/[A-Za-z]:[/\\]/.test(path) ? path.slice(1) : path
+}
+
+/**
  * Create a source from various input types
  */
 export function createSource(input: string | Uint8Array | ArrayBuffer | Source): Source {
@@ -12,7 +21,7 @@ export function createSource(input: string | Uint8Array | ArrayBuffer | Source):
     if (input.startsWith('http://') || input.startsWith('https://')) {
       return { type: 'url', url: input }
     }
-    return { type: 'file', path: input }
+    return { type: 'file', path: normalizeFilePath(input) }
   }
 
   if (input instanceof Uint8Array) {
@@ -37,7 +46,7 @@ export function bufferSource(data: Uint8Array | ArrayBuffer): BufferSource {
  * Create a file source
  */
 export function fileSource(path: string): FileSource {
-  return { type: 'file', path }
+  return { type: 'file', path: normalizeFilePath(path) }
 }
 
 /**

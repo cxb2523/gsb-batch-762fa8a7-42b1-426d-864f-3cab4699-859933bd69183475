@@ -4,8 +4,9 @@ import { decodeAudio } from '@ts-audio/core'
 import { decodeFlacFile, readFlacMetadata } from './flac-audio'
 import { flacMd5Bytes, parseFlacFrameHeader } from './flac-decoder'
 import { encodeFlac, FlacEncodeError } from './flac-encoder'
+import { fileURLToPath } from 'node:url'
 
-const fixture = (name: string): string => new URL(`../test/fixtures/voice/${name}`, import.meta.url).pathname
+const fixture = (name: string): string => fileURLToPath(new URL(`../test/fixtures/voice/${name}`, import.meta.url))
 const bytes = async (name: string): Promise<Uint8Array> => new Uint8Array(await Bun.file(fixture(name)).arrayBuffer())
 const hex = (data: Uint8Array): string => Buffer.from(data).toString('hex')
 

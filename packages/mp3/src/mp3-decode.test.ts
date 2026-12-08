@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { AudioTooLongError, decodeAudio, decodeAudioToWav, decodeWav, UnsupportedAudioCodecError } from '@ts-audio/core'
 import { createMp3Decoder, decodeMp3File, isMp3, readMp3Frames } from './mp3-audio'
+import { fileURLToPath } from 'node:url'
 
-const fixture = (path: string): string => new URL(`../test/fixtures/voice/${path}`, import.meta.url).pathname
+const fixture = (path: string): string => fileURLToPath(new URL(`../test/fixtures/voice/${path}`, import.meta.url))
 const bytes = async (path: string): Promise<Uint8Array> => new Uint8Array(await Bun.file(fixture(path)).arrayBuffer())
 
 /** Signal to error of `actual` against `expected`, over `expected`'s length, in dB. */

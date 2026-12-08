@@ -5,8 +5,9 @@ import { Conversion } from './conversion'
 import { Output } from './output'
 import { decodeAudio, decodeAudioPackets } from './audio-decode'
 import { createInput } from './input'
+import { fileURLToPath } from 'node:url'
 
-const root = new URL('../../', import.meta.url).pathname
+const root = fileURLToPath(new URL('../../', import.meta.url))
 const voice = (name: string): string => `${root}aac/test/fixtures/voice/voice-${name}.aac`
 const fixtures = ['aac-lc', 'aac-stereo', 'he-aac'].map(voice).concat(`${root}ts-audio/test/fixtures/tone.aac`)
 const read = (path: string): Promise<Uint8Array> => Bun.file(path).bytes()

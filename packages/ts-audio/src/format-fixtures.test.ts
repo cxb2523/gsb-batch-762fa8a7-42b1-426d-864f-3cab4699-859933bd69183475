@@ -10,6 +10,7 @@ import { Conversion } from './conversion'
 import { Input } from './input'
 import { createSource } from './source'
 import { Output } from './output'
+import { fileURLToPath } from 'node:url'
 
 interface Fixture {
   name: string
@@ -28,7 +29,7 @@ const fixtures: Fixture[] = [
 ]
 
 function path(filename: string): string {
-  return new URL(`../test/fixtures/${filename}`, import.meta.url).pathname
+  return fileURLToPath(new URL(`../test/fixtures/${filename}`, import.meta.url))
 }
 
 describe('committed audio format fixtures', () => {

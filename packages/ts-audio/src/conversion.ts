@@ -33,6 +33,11 @@ export interface ConversionInitOptions {
   input: Input
   output: Output
   options?: ConversionOptions
+  /**
+   * Aborts the conversion between packets; the output is left
+   * unfinished, and a file target is never written at all.
+   */
+  signal?: AbortSignal
 }
 
 /**
@@ -57,18 +62,20 @@ export class Conversion {
   private startTimestamp = 0
   private mode: ConversionMode = 'copy'
   private plan: TranscodePlan | null = null
+  private signal?: AbortSignal
 
-  private constructor(input: Input, output: Output, options: ConversionOptions = {}) {
+  private constructor(input: Input, output: Output, options: ConversionOptions = {}, signal?: AbortSignal) {
     this.input = input
     this.output = output
     this.options = options
+    this.signal = signal
   }
 
   /**
    * Create and initialize a conversion
    */
   static async init(opts: ConversionInitOptions): Promise<Conversion> {
-    const conversion = new Conversion(opts.input, opts.output, opts.options)
+    const conversion = new Conversion(opts.input, opts.output, opts.options, opts.signal)
     await conversion.initialize()
     return conversion
   }
@@ -204,6 +211,13 @@ export class Conversion {
     return { codec, bitDepth: depth }
   }
 
+  /** The reason an abort gave, or a plain error when it gave none. */
+  private throwIfAborted(): void {
+    if (this.signal?.aborted) {
+      throw this.signal.reason ?? new Error('Conversion aborted')
+    }
+  }
+
   /**
    * Decodes the whole input, changes what was asked for, and encodes it again.
    * Decoding goes through decodeAudio, so the samples are exactly the ones it
@@ -215,7 +229,8 @@ export class Conversion {
     if (source.type === 'stream')
       throw new Error('Converting a stream decodes it a second time, which a stream cannot be read for; read it into a buffer first')
 
-    const decoded = await decodeAudio(source)
+    const decoded = await decodeAudio(source, { signal: this.signal })
+    this.throwIfAborted()
     let sampleRate = decoded.sampleRate
     let channels = decoded.channels
 
@@ -369,6 +384,7 @@ export class Conversion {
     }
 
     this.startTimestamp = Date.now()
+    this.throwIfAborted()
 
     if (this.mode === 'transcode') {
       const result = await this.transcode()
@@ -380,9 +396,13 @@ export class Conversion {
 
     // Process all packets
     for await (const packet of this.input.packets(this.inputTrack.id)) {
+      this.throwIfAborted()
       const shouldContinue = await this.processPacket(packet)
       if (!shouldContinue) break
     }
+
+    // A cancel on the last packet still stops the file being finished.
+    this.throwIfAborted()
 
     // Finalize output
     const result = await this.output.finalize()
