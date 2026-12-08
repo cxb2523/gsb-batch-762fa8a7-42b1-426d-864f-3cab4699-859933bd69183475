@@ -1,0 +1,91 @@
+# Tessel
+
+A media player for Samsung Tizen TVs. It plays what is on your USB drive, your NAS and your network, with the TV's own remote and the TV's own hardware decoder.
+
+![Home screen](docs/screenshots/home.png)
+
+| | |
+|---|---|
+| ![A folder on an SMB share](docs/screenshots/share.png) | ![Film info beside the list](docs/screenshots/film-info.png) |
+| Browse a share, pin folders, play or shuffle everything below | Posters and details from the files your library manager saved |
+
+<details>
+<summary>Settings</summary>
+
+![Settings](docs/screenshots/settings.png)
+
+</details>
+
+## Features
+
+- **Sources:** USB and internal storage, SMB shares, WebDAV servers, DLNA media servers, and any HTTP / HLS / DASH / RTSP / RTMP address
+- **Video and music:** whatever the TV decodes (H.264, HEVC, VP9, AAC, MP3, AC3, EAC3), with resume, auto-play of the next file, repeat and shuffle
+- **Subtitles:** SRT, VTT, ASS, SAMI and `.txt` files next to the video, and every embedded MP4 / MKV track, with adjustable size, font, colour and position
+- **Music plays on while you browse**, with tags and cover art
+- **Pictures, text files and playlists:** a photo viewer with slideshow, a text viewer, and M3U / PLS lists including IPTV
+- **Film and episode info:** posters and details from JRiver, Kodi, Jellyfin or Emby files next to a video. No library to scan
+- **Favorites and Recently Played:** the next episode is one step from the home screen
+- **Cast a link from your phone:** scan a QR code once, paste a link, it plays
+- **INFO:** codec, resolution, HDR type, audio and subtitle tracks of what is playing
+- **Network access is yours to limit:** everything, only your own servers (the default), or none
+- **[Transcode server](transcode-server/)** for what the TV can't decode (DivX, DTS, TrueHD) and for real 5.1 to a soundbar
+
+Every feature, with the fine print: [docs/FEATURES.md](docs/FEATURES.md).
+
+## Install
+
+1. **Developer Mode** on the TV: Apps → press `1 2 3 4 5` → Developer Mode **ON** → enter your PC's IP → reboot.
+2. **Easy:** install [Apps2Samsung](https://github.com/Apps2Samsung/Apps2Samsung/releases/latest), pick the *Tizen Community* channel and choose **Tessel**. It signs and sideloads for you.
+3. **Manual:** download `tessel.wgt` from [Releases](https://github.com/PatrickSt1991/tessel-tizen-tv/releases), re-sign it with your own distributor certificate in Tizen Studio, then:
+
+   ```bash
+   sdb connect <tv-ip>
+   sdb install tessel.wgt
+   ```
+
+Tessel needs Tizen 4.0 or later: a 2018 set or newer. Tested on a 2019 RU7020, a 2023 S90C and a 2024 QN90D (Tizen 9.0); nobody has reported on a 2018 set yet.
+
+### Older TVs: Tessel Lite
+
+Sets from 2015–2017 (Tizen 2.3, 2.4, 3.0) can't run Tessel. **Tessel Lite** is a separate small app for them that plays a stream address, typed on the TV or sent from your phone at [tessel.madebypatrick.nl](https://tessel.madebypatrick.nl/). No USB, no servers, no subtitles, English only.
+
+Install `tessel-lite.wgt` from [Releases](https://github.com/PatrickSt1991/tessel-tizen-tv/releases) the manual way above. It sits next to Tessel, not over it. Lite is written from Samsung's documentation and has not been run on a TV that old; if you try it, an [issue](https://github.com/PatrickSt1991/tessel-tizen-tv/issues) with the model and what happened is welcome.
+
+## Docs
+
+- [Features in detail](docs/FEATURES.md)
+- [Playback notes](docs/PLAYBACK-NOTES.md): files the TV can't decode, 5.1 that comes out as stereo
+- [Transcode server](transcode-server/README.md): Docker or native binaries, pairing, surround
+- [Cast from another device](docs/SEND-URL-FROM-DEVICE.md)
+- [Files onto the USB stick from your PC](docs/REMOTE.md)
+- [Reading the app's log](docs/DEBUG-LOG.md)
+- [Why a web app and not native](docs/WHY-WEB-APP.md)
+
+## Building
+
+```bash
+bash tizen-app/build.sh      # unsigned .wgt in dist/
+```
+
+Every merge to `main` publishes a release named after the `version` in `tizen-app/config.xml`. A pull request that touches `tizen-app/` has to raise that version (feature: minor, fix: patch); the *version-check* workflow blocks the merge until it does.
+
+## Translations
+
+The app follows the TV's language, or *Settings → App language*. Strings live in one flat JSON file per language:
+
+- `tizen-app/i18n/<locale>.json`: the TV app
+- `transcode-server/internal/web/static/i18n/<locale>.json`: the transcode server's setup page
+
+`en.json` is the source; keys a translation leaves out show in English. Keep `{0}`, `{1}` … as they are. Fixes are welcome as a pull request, and editing the file on GitHub is enough.
+
+## Support
+
+If Tessel is useful to you, consider a coffee: [ko-fi.com/M4M71JOT9R](https://ko-fi.com/M4M71JOT9R)
+
+## Credits
+
+Built on Samsung's AVPlay API. MIT licensed, see [LICENSE](LICENSE).
+
+Tessel was called **VLC TV** before version 1.7.0. It is an independent project, not affiliated with or endorsed by VideoLAN, and it doesn't use libVLC. VLC is a trademark of VideoLAN.
+
+The films in the screenshots are [Blender Studio open movies](https://studio.blender.org/films/) (Big Buck Bunny, Elephants Dream, Sintel, Spring); their artwork is © Blender Foundation, used under Creative Commons Attribution.

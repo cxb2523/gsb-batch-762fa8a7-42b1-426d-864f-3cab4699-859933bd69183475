@@ -1,0 +1,3769 @@
+/* Top-level app coordinator: state, view transitions, action dispatch.
+ *
+ * Views (mutually exclusive):
+ *   home    — start screen with three tiles
+ *   url     — keyboard-input URL entry
+ *   browse  — file browser (USB / local roots), and a playlist's entries
+ *   player  — fullscreen video with OSD
+ *   viewer  — picture or text viewer (js/viewer.js) over a browser folder
+ */
+
+(function () {
+
+    /* ── Recently-played (localStorage-backed, capped) ───────────────── */
+    var RECENT_KEY = 'vlctv_recent_v1';
+    function getRecent() {
+        try { return JSON.parse(localStorage.getItem(RECENT_KEY) || '[]'); }
+        catch (e) { return []; }
+    }
+    function pushRecent(item) {
+        if (!Settings.get('recentHistory')) return;   // switched off (issue #142)
+        /* Subtitle entries carry a Tizen File object that won't survive
+         * JSON.stringify (it serializes to {}).  Keep only the plain
+         * fields needed to find the same sibling SRT on the next replay —
+         * Browser.readSubtitleText will lazily re-resolve the File from
+         * the path when it's actually needed.  Extracted-from-MP4 subs
+         * are skipped: they live in wgt-private-tmp with random names and
+         * get re-generated on next file open anyway. */
+        var subs = (item.subtitles || [])
+            .filter(function (s) { return s && !s._extracted; })
+            .map(function (s) {
+                var keep = {
+                    name:     s.name,
+                    lang:     s.lang || '',
+                    ext:      s.ext  || '',
+                    fullPath: s.fullPath || '',
+                    uri:      s.uri || ''
+                };
+                if (s.loose) keep.loose = true;
+                if (s.dir)   keep.dir = s.dir;
+                return keep;
+            });
+        var entry = { uri: item.uri, title: item.title };
+        if (subs.length) entry.subtitles = subs;
+        // Where a share file's tags are read when it plays through the
+        // transcode server (a URL; a USB File wouldn't survive JSON).
+        if (typeof item.tagSrc === 'string') entry.tagSrc = item.tagSrc;
+        if (typeof item.art === 'string') entry.art = item.art;
+
+        // The same USB file under the name the drive was mounted by last
+        // time is the same entry (issue #181).
+        var key = UsbPaths.key(entry.uri);
+        var list = getRecent().filter(function (x) { return UsbPaths.key(x.uri) !== key; });
+        list.unshift(entry);
+        setRecent(list.slice(0, 20));
+    }
+    function setRecent(list) {
+        try { localStorage.setItem(RECENT_KEY, JSON.stringify(list)); } catch (e) {}
+    }
+
+    function clearRecent() {
+        try { localStorage.removeItem(RECENT_KEY); } catch (e) {}
+    }
+    /* The Home tiles that follow a setting: Recently Played (issue #142),
+     * and Servers, which is only a refusal while network access is off.
+     * The grid lays out whichever tiles are left, still centred; with
+     * Recently Played hidden the cursor starts on Favorites. */
+    function applyHomeTiles() {
+        var recent  = document.querySelector('.tile[data-action="browse-recent"]');
+        if (recent) recent.classList.toggle('hidden', !Settings.get('recentHistory'));
+        var servers = document.querySelector('.tile[data-action="browse-servers"]');
+        if (servers) servers.classList.toggle('hidden', NetworkAccess.level() === 'none');
+    }
+
+    /* ── Watched marks and resume positions: js/watch-history.js ─────
+     * A file is marked watched when playback finishes (oncomplete) or the
+     * user leaves after ≥ 90 % of it; anything short of that keeps its
+     * position so the file can pick up where it left off. */
+    /* Aim the resume seek this far BEFORE the saved position.  AVPlay can
+     * only land on keyframes and rounds the seek target forward to the
+     * next one (~5-6 s GOPs are typical), so an exact-target seek ends up
+     * PAST where the user left off.  Backing off 10 s makes the snap land
+     * at or just before the exit point — replaying a few seconds of
+     * context instead of silently skipping content. */
+    var RESUME_BACKOFF_MS = 10000;
+    /* Prev doubles as Restart: past this point in the file it seeks to 0,
+     * and only a press within the first seconds jumps to the previous item
+     * (the music-player convention).  Also the floor for dimming the OSD
+     * button when there is neither a previous item nor anything to rewind. */
+    var RESTART_THRESHOLD_MS = 3000;
+
+    // Where the error hints send people for the transcode server.
+    var RELEASES_URL = 'github.com/PatrickSt1991/tessel-tizen-tv/releases';
+
+    /* ── State ────────────────────────────────────────────────────── */
+    var state = {
+        view:       'home',        // home | url | browse | player
+        browseDir:  null,          // current Tizen File or null at root listing
+        browseAtRoot: true,        // true when listing the virtual roots
+        browseRoot: null,          // { name, fullPath } of the virtual root being browsed, if known
+        browsePinned: null,        // { id, path } of the pinned folder opened from Favorites, if any
+        browseTrail: [],           // the folders opened on the way down to browseDir, for Back
+        playingUri: null,
+        playingTitle: '',
+        // Where the current playback was launched from, so exiting the
+        // player returns to that menu instead of always jumping home.
+        origin:     'home',        // 'browse' | 'recent' | 'url' | 'home'
+        originDir:  null,          // Tizen File of the browse folder when origin==='browse'
+        // Ordered playable siblings + position, powering auto-play / next-prev.
+        playlist:   [],            // [{ uri, title, subtitles }]
+        playlistIndex: -1,
+        // Set while smart routing plays a share file directly instead of
+        // through the transcode server: { uri, title, opts } to replay if the
+        // direct open never starts.  See retryThroughServer().
+        directFallback: null,
+        // Set while the browse view lists a playlist's entries: what BACK does
+        // there instead of going up a folder.  See openPlaylist().
+        listBack:   null,
+        // The playlist being shown, so leaving the player can return to it:
+        // { src, entries, group }.
+        playlistView: null,
+        // Where leaving the player goes when the list came from elsewhere
+        // (the SMB browser hands this over): fn({ uri, title }).
+        originBack: null,
+        // Music playing on while the user browses, with the mini-player up
+        // (issue #105).  See minimizePlayer().
+        background: false,
+        playingIsAudio: false,
+        // Files that failed in a row in the background, so a folder of
+        // broken files can't cycle forever under repeat-all.
+        bgErrors:   0
+    };
+    // Latest progress sample, used to decide partial-watch → watched on exit.
+    var lastProgress = { time: 0, duration: 0 };
+    // Throttle for the periodic resume-position checkpoint.
+    var lastResumeSaveAt = 0;
+    // Set once the current file's duration has been passed to MediaInfo.
+    var durationNoted = false;
+    /* Store the duration AVPlay reports for the browser's length column.
+     * Only USB files are stored, since only they carry a File object. */
+    function noteDuration(ms) {
+        var item = state.playlist[state.playlistIndex];
+        if (!item || !item.file || item.uri !== state.playingUri) return;
+        MediaInfo.put({ uri: item.uri, size: item.file.fileSize, mtime: item.file.modified }, { dur: ms });
+    }
+    // Whether the OSD Prev button is currently lit as "Restart".
+    var prevRestartLit = false;
+
+    /* When the TV goes to standby, Tizen suspends the WebView.  AVPlay does
+     * NOT survive this cleanly: on wake the session comes back with A/V
+     * desync (short standby) or in a broken state where every operation
+     * returns a codec-shaped error (long standby — the "MKV couldn't be
+     * played" false report in issue #42).  Instead of trusting whatever
+     * AVPlay hands back, we snapshot the current file + position on hidden
+     * and re-open it from scratch on visible.  See onVisibilityChange +
+     * the pendingResume block in the onstatechange('playing') handler. */
+    var standbySnapshot = null;
+    var pendingResume   = null;
+
+    /* ── Init ─────────────────────────────────────────────────────── */
+    function init() {
+        Remote.init();
+        watchOsdForSubtitles();
+
+        // Wire button data-action click → dispatch.  Buttons stay
+        // keyboard-activatable too because UI.activateFocused() calls click().
+        document.body.addEventListener('click', function (ev) {
+            var t = ev.target.closest('[data-action]');
+            if (t) handleAction(t.dataset.action, t);
+        });
+
+        // Collapsible Settings sections (issue #28): clicking a section
+        // toggle expands or collapses the next-sibling .settings-group it
+        // points at via data-toggle.  Because the collapsed state uses
+        // display:none, the inputs inside fall out of the focusable list
+        // and the D-pad can't accidentally land on them — which is what
+        // was popping the on-screen keyboard repeatedly and lagging /
+        // crashing the app on slower Tizen firmware.
+        document.body.addEventListener('click', function (ev) {
+            var t = ev.target.closest('.settings-section-toggle');
+            if (!t) return;
+            var grp = document.getElementById(t.getAttribute('data-toggle'));
+            if (!grp) return;
+            var opening = grp.classList.contains('is-collapsed');
+            grp.classList.toggle('is-collapsed', !opening);
+            t.setAttribute('aria-expanded', opening ? 'true' : 'false');
+            UI.refreshFocusables();
+        });
+
+        watchPlaylistList();
+        MediaMeta.init();
+
+        // Preset URL chips
+        document.querySelectorAll('.preset').forEach(function (el) {
+            el.addEventListener('click', function () {
+                document.getElementById('url-input').value = el.dataset.url;
+                openUrl(el.dataset.url);
+            });
+        });
+
+        // Global remote handler — dispatched per current view
+        Remote.push(globalKeyHandler);
+
+        // Player events
+        Player.setListener('onstatechange', function (s) {
+            if (typeof Debug !== 'undefined') Debug.player('state → ' + s);
+            updatePlayPauseButton(s);
+            updateMiniPlayer();
+            if (s === 'playing') {
+                state.bgErrors = 0;
+                /* Don't clear the watchdog here — it needs to keep running so
+                 * it can detect the "PLAYING but stuck at time=0" case.  The
+                 * watchdog disarms itself once it sees time advancing. */
+                hideSpinner();
+                showOSD(true);
+                scheduleOSDHide();
+                applyLanguagePreferences();
+                updateSpeedButton();   // Player.open reset speed to 1×; reflect it on the OSD
+
+                /* Post-standby resume (issue #42): apply the saved position
+                 * + paused state once the freshly-reopened file is actually
+                 * playing.  Left paused so pressing Play resumes on the
+                 * user's terms rather than blasting audio on TV wake. */
+                if (pendingResume) {
+                    var pr = pendingResume; pendingResume = null;
+                    if (typeof Debug !== 'undefined')
+                        Debug.player('standby-resume: seekTo=' + pr.pos + ' paused=' + pr.paused);
+                    try {
+                        if (pr.pos > 1500) {
+                            Player.seekTo(pr.pos);
+                            if (pr.announce) UI.toast(I18n.t('player.resumedFrom', fmtTime(pr.pos)));
+                        }
+                        if (pr.paused) Player.pause();
+                    } catch (e) {}
+                }
+            }
+        });
+        Player.setListener('onerror', function (msg) {
+            var text = typeof msg === 'string' ? msg
+                       : (msg && msg.message ? msg.message : JSON.stringify(msg));
+            if (typeof Debug !== 'undefined') Debug.error('player onerror: ' + text);
+            if (retryThroughServer('player error: ' + text)) return;
+            // If the failing URL is an SMB or WebDAV proxy stream, drain the
+            // service's ring-buffer log to the PC listener so we can diagnose
+            // what the proxy was doing when AVPlay gave up.
+            if (typeof SMB !== 'undefined' && SMB.isStreamUrl && (SMB.isStreamUrl(state.playingUri) ||
+                (typeof WebDAV !== 'undefined' && WebDAV.isStreamUrl(state.playingUri)))) {
+                try { SMB.dumpServiceLogs(); } catch (e) {}
+            }
+            // A USB file that isn't there (the drive was unplugged, or the
+            // file deleted) fails as PLAYER_ERROR_INVALID_URI, which on an
+            // MKV read as a codec problem (issue #181).  Ask the drives
+            // before blaming the file.
+            var failed = state.playingUri;
+            if (typeof tizen === 'undefined' || !tizen.filesystem || !UsbPaths.split(failed)) { showError(text); return; }
+            UsbPaths.exists(tizen.filesystem, failed, function (there) {
+                if (state.playingUri !== failed) return;
+                if (there === false) {
+                    if (typeof Debug !== 'undefined') Debug.error('not on any USB drive: ' + failed);
+                    showError(I18n.t('err.fileGone'), 'gone');
+                } else {
+                    showError(text);
+                }
+            });
+        });
+        Player.setListener('onbuffering', function (active) {
+            if (active) showSpinner(I18n.t('player.buffering'));
+            else hideSpinner();
+        });
+        Player.setListener('onprogress', function (p) {
+            lastProgress = { time: (p && p.time) || 0, duration: (p && p.duration) || 0 };
+            if (lastProgress.duration && !durationNoted) {
+                durationNoted = true;
+                noteDuration(lastProgress.duration);
+            }
+            // A committed scrub seek stays "waiting" until the playhead
+            // lands near its target (async AVPlay seeks report the pre-seek
+            // position for a while), with a timeout for failed seeks.
+            if (scrub.waiting && !scrub.active &&
+                (Math.abs(lastProgress.time - scrub.pos) <= SCRUB_SETTLE_TOL_MS ||
+                 Date.now() - scrub.commitAt > SCRUB_SETTLE_MAX_MS))
+                scrub.waiting = false;
+            // While scrubbing or settling, the bar shows the preview
+            // position, not the real playhead.
+            if (!scrub.active && !scrub.waiting)
+                updateProgress(p && p.time, p && p.duration);
+            if (state.background) updateMiniProgress();
+            // Prev lights up as Restart once past the first seconds.
+            var canRestart = lastProgress.time > RESTART_THRESHOLD_MS;
+            if (canRestart !== prevRestartLit) { prevRestartLit = canRestart; updateNextPrevButtons(); }
+            // Checkpoint the position every 5 s so it survives a power-off
+            // or app kill where exitPlayer never gets a chance to run.
+            if (state.playingUri && lastProgress.time >= WatchHistory.RESUME_MIN_MS &&
+                Date.now() - lastResumeSaveAt > 5000) {
+                lastResumeSaveAt = Date.now();
+                WatchHistory.saveResumePos(state.playingUri, lastProgress.time, lastProgress.duration);
+                WatchSync.progress(state.playingUri);
+            }
+        });
+        Player.setListener('oncomplete', function () {
+            if (Settings.get('repeatMode') === 'one' && state.playingUri) {
+                if (typeof Debug !== 'undefined') Debug.player('oncomplete: repeating');
+                Player.seekTo(0);
+                Player.play();
+                return;
+            }
+            // A file that played to the end counts as watched.
+            WatchHistory.markWatched(state.playingUri);
+            WatchSync.push(state.playingUri);
+            // Auto-play the next sibling if enabled and one exists; repeat-all
+            // goes on by definition, wrapping round at the end.
+            if ((Settings.get('autoPlay') || Settings.get('repeatMode') === 'all') && playNext(true)) return;
+            UI.toast(I18n.t('player.finished'));
+            if (state.background) stopBackground();
+            else exitPlayer();
+        });
+        // A track being read out of the container, or one that turned out
+        // unreadable — the only place the user hears about either.
+        Player.setListener('onsubnotice', function (msg) {
+            if (msg) UI.toast(msg);
+        });
+        Player.setListener('oninfoupdated', function () { updateOsdHdr(false); });
+        Player.setListener('onsubsupdated', function () {
+            // Tracks the container declared but AVPlay never listed land
+            // here — give an unmatched language preference another go.
+            retrySubtitlePreference();
+            // MP4 embedded-sub extraction completed.  If the CC menu is
+            // currently open, re-render it so the new entries appear.
+            var menu = document.getElementById('track-menu');
+            if (menu && !menu.classList.contains('hidden')) {
+                openTrackMenu();
+            }
+        });
+
+        // Reflow display rect on size changes
+        window.addEventListener('resize', Player.setDisplayRect);
+
+        // Standby-safe playback restore (issue #42).
+        document.addEventListener('visibilitychange', onVisibilityChange);
+
+        // Second path for dedicated remote media keys (issue #42): on some
+        // Samsung Smart Monitors the remote's Play / Pause / FF / RW keys
+        // never arrive as `keydown` events at all — they're routed through
+        // Chromium's MediaSession API instead.  Register handlers so those
+        // remotes control playback too.  Only meaningful for the HTML5
+        // backend (MP4/HLS); the AVPlay backend doesn't own a media element
+        // and never becomes the browser's "active" media session, so this
+        // is best-effort — the tvinputdevice path in remote.js remains the
+        // primary route for AVPlay files.
+        installMediaSessionHandlers();
+
+        applyHomeTiles();            // Recently Played / Servers tiles on or off
+        UI.showView('view-home');
+        updateRepeatButton();        // reflect saved repeat preference on OSD
+        updateShuffleButton();       // reflect saved shuffle preference on OSD
+        /* A mode saved by an older build that no longer exists — the zoom
+           and crop modes AVPlay turned out to be incapable of — would show
+           as Fit on the OSD while the stored value said otherwise. */
+        if (!AspectRatio.isKnown(Settings.get('aspectMode'))) Settings.set('aspectMode', 'fit');
+        updateAspectButton();        // reflect the saved aspect mode on the OSD
+        SubtitleStyle.apply();       // push saved subtitle appearance onto the overlay
+        openStartScreen();           // straight on to the chosen screen (issue #149)
+    }
+
+    /* Open the screen Settings → Start screen names, as if its Home tile
+     * had been pressed: Home stays underneath, so Back from that screen
+     * lands there the same way it does after pressing the tile.  Recently
+     * Played switched off, or a list that turns out empty (its tile only
+     * toasts), leaves the app on Home. */
+    function openStartScreen() {
+        var code = Settings.get('startScreen');
+        var action = StartScreen.actionFor(code);
+        if (!action) return;
+        if (code === 'recent' && !Settings.get('recentHistory')) return;
+        if (code === 'servers' && NetworkAccess.level() === 'none') return;
+        if (typeof Debug !== 'undefined') Debug.view('start screen: ' + code);
+        handleAction(action);
+    }
+
+    /* ── Action dispatcher ────────────────────────────────────────── */
+    function handleAction(action, el) {
+        if (typeof Debug !== 'undefined') Debug.action(action);
+        switch (action) {
+            case 'open-url':           openUrlView(); break;
+            case 'browse-usb':         openBrowserAtRoot(); break;
+            case 'browse-servers':     if (NetworkAccess.checkFeature(I18n.t('home.servers'), Servers.openBrowser)) Servers.openBrowser(); break;
+            // No longer tiles — the Servers tile covers all three — but a
+            // start screen chosen before 1.31.0 still names one of them.
+            case 'browse-smb':         if (NetworkAccess.checkFeature(I18n.t('home.smb'), SMB.openBrowser)) SMB.openBrowser(); break;
+            case 'browse-dlna':        if (NetworkAccess.checkFeature(I18n.t('home.dlna'), DLNA.openBrowser)) DLNA.openBrowser(); break;
+            case 'browse-webdav':      if (NetworkAccess.checkFeature(I18n.t('home.webdav'), WebDAV.openBrowser)) WebDAV.openBrowser(); break;
+            case 'browse-recent':      openRecent(); break;
+            case 'browse-favorites':   openFavorites(); break;
+            case 'open-settings':      openSettings(); break;
+            case 'open-current-url': {
+                var v = document.getElementById('url-input').value.trim();
+                if (v) openUrl(v);
+                else UI.toast(I18n.t('url.enterFirst'));
+                break;
+            }
+            case 'fetch-remote-url':   fetchRemoteUrl(); break;
+            case 'save-current-url':   saveCurrentUrl(); break;
+            case 'play-saved':         playSaved(el.dataset.id); break;
+            case 'saved-menu':         openSavedMenu(el.dataset.id); break;
+            case 'saved-edit-done':    finishSavedEdit(); break;
+            case 'saved-edit-cancel':  closeSavedEdit(); break;
+            case 'back-home':          backToHome(); break;
+            case 'play-pause':         Player.togglePause(); scheduleOSDHide(); break;
+            case 'stop':               exitPlayer(); break;
+            case 'prev':               handlePrev(); break;
+            case 'next':               if (!playNext(false)) UI.toast(I18n.t('player.noNext'));     break;
+            case 'rewind':             Player.seekRel(-10000); flashOSD(); break;
+            case 'forward':            Player.seekRel( 10000); flashOSD(); break;
+            case 'seek-backward':      Player.seekRel(-60000); flashOSD(); break;
+            case 'seek-forward':       Player.seekRel( 60000); flashOSD(); break;
+            case 'toggle-repeat':      toggleRepeat(); break;
+            case 'toggle-shuffle':     toggleShuffle(); break;
+            case 'open-speed-picker':  openSpeedPicker(); break;
+            case 'open-aspect-picker': openAspectPicker(); break;
+            case 'open-track-menu':    openTrackMenu(); break;
+            case 'close-track-menu':   closeTrackMenu(); break;
+            case 'open-file-info':     toggleFileInfo(); break;
+            case 'close-file-info':    closeTrackMenu(); break;
+            case 'setting-ui-lang':       openUiLangPicker(); break;
+            case 'setting-start-screen':  openStartScreenPicker(); break;
+            case 'setting-audio-lang':    openLangPicker('audioLang',    I18n.t('settings.audioLang'), LanguageList.forAudio());    break;
+            case 'setting-subtitle-lang': openLangPicker('subtitleLang', I18n.t('settings.subtitleLang'), LanguageList.forSubtitle()); break;
+            case 'setting-repeat-mode':   openRepeatPicker(); break;
+            case 'setting-auto-play':     openAutoPlayPicker(); break;
+            case 'setting-resume-mode':   openResumeModePicker(); break;
+            case 'setting-shared-history': openSharedHistoryPicker(); break;
+            case 'setting-recent':        openRecentPicker(); break;
+            case 'setting-network':       openNetworkPicker(); break;
+            case 'setting-recent-clear':  confirmRecentClear(); break;
+            case 'setting-shuffle':       openShufflePicker(); break;
+            case 'setting-aspect-mode':   openAspectPicker(); break;
+            case 'setting-browse-filter': openBrowseFilterPicker(); break;
+            case 'setting-show-hidden':   openShowHiddenPicker(); break;
+            case 'setting-folder-play':   openFolderPlayPicker(); break;
+            case 'setting-show-meta':     openShowMetaPicker(); break;
+            case 'setting-list-scroll':   openListScrollPicker(); break;
+            case 'setting-show-support':  openShowSupportPicker(); break;
+            case 'setting-slideshow-interval': openSlideshowPicker(); break;
+            case 'setting-subtitle-size':     openSubtitlePicker('subtitleSize',     I18n.t('settings.subSize'),     SubtitleStyle.forSize());     break;
+            case 'setting-subtitle-font':     openSubtitlePicker('subtitleFont',     I18n.t('settings.subFont'),     SubtitleStyle.forFont());     break;
+            case 'setting-subtitle-color':    openSubtitlePicker('subtitleColor',    I18n.t('settings.subColor'),    SubtitleStyle.forColor());    break;
+            case 'setting-subtitle-weight':   openSubtitlePicker('subtitleWeight',   I18n.t('settings.subWeight'),   SubtitleStyle.forWeight());   break;
+            case 'setting-subtitle-position': openSubtitlePicker('subtitlePosition', I18n.t('settings.subPosition'), SubtitleStyle.forPosition()); break;
+            case 'setting-subtitle-bg':       openSubtitlePicker('subtitleBg',       I18n.t('settings.subBg'),       SubtitleStyle.forBg());       break;
+            case 'close-picker':       closePicker(); break;
+        }
+    }
+
+    /* ── URL playback ─────────────────────────────────────────────── */
+    function openUrlView() {
+        closeSavedEdit(true);
+        renderSavedStreams();
+        UI.showView('view-url'); state.view = 'url';
+    }
+    function openUrl(url, title) {
+        if (!NetworkAccess.check(url, null, function () { openUrl(url, title); })) return;
+        title = title || urlBaseName(url);
+        // A channel or song list can't go to AVPlay as it is (issue #110):
+        // read it first.  An HLS manifest turns out to be one when read, and
+        // is then played exactly as before — so is anything that can't be
+        // read here, which leaves AVPlay to try it.
+        if (Playlist.isPlaylistUrl(url)) {
+            openPlaylist({
+                title:   title,
+                read:    function (cb) { fetchBytes(url, cb); },
+                resolve: function (ref) { return Playlist.resolveUrl(ref, url); },
+                playAsStream: function () { playStreamUrl(url, title); },
+                // Drawn again: a channel may have been saved in the list.
+                back:    function () { renderSavedStreams(); UI.showView('view-url'); state.view = 'url'; }
+            });
+            return;
+        }
+        playStreamUrl(url, title);
+    }
+    function playStreamUrl(url, title) {
+        state.origin    = 'url';
+        state.originDir = null;
+        state.playlist  = [{ uri: url, title: title }];
+        state.playlistIndex = 0;
+        playUri(url, title, { askResume: true });
+    }
+
+    /* ── Saved streams (issue #119) ───────────────────────────────────
+     * The user's own named list on the URL screen: OK on a chip plays it,
+     * the ⋯ chip beside it edits, moves or removes it.  Saving and editing
+     * share one name + URL form that takes the screen while it's open. */
+    var savedEditing = null;           // id being edited, '' for a new one, null when closed
+    var savedMenuFor = null;           // whose ⋯ menu was opened last, to come back to
+
+    function renderSavedStreams() {
+        var box  = document.getElementById('saved-streams');
+        var list = document.getElementById('saved-streams-list');
+        if (!box || !list) return;
+        var items = SavedStreams.list();
+        list.innerHTML = '';
+        items.forEach(function (s) {
+            var row = document.createElement('div');
+            row.className = 'saved-item';
+            var play = document.createElement('button');
+            play.className = 'preset saved-stream';
+            play.dataset.action = 'play-saved';
+            play.dataset.id = s.id;
+            play.textContent = s.name;
+            play.title = s.url;
+            var more = document.createElement('button');
+            more.className = 'preset saved-more';
+            more.dataset.action = 'saved-menu';
+            more.dataset.id = s.id;
+            more.textContent = '⋯';
+            more.setAttribute('aria-label', I18n.t('saved.options', s.name));
+            row.appendChild(play);
+            row.appendChild(more);
+            list.appendChild(row);
+        });
+        box.classList.toggle('hidden', !items.length);
+        if (state.view === 'url') UI.refreshFocusables();
+    }
+
+    /* Focus a saved stream's chip once the list has been drawn again;
+     * Play when the list has nothing left to land on. */
+    function focusSaved(id, which) {
+        setTimeout(function () {
+            var el = id && document.querySelector('#saved-streams-list [data-action="' +
+                         (which || 'play-saved') + '"][data-id="' + id + '"]');
+            UI.focusOn(el || document.querySelector('#view-url [data-action="open-current-url"]'));
+        }, 0);
+    }
+
+    function playSaved(id) {
+        var s = SavedStreams.get(id);
+        if (!s) return;
+        document.getElementById('url-input').value = s.url;
+        openUrl(s.url, s.name);
+    }
+
+    function saveCurrentUrl() {
+        var url = document.getElementById('url-input').value.trim();
+        if (!url) { UI.toast(I18n.t('url.enterFirst')); return; }
+        var dup = SavedStreams.findByUrl(url);
+        if (dup) { UI.toast(I18n.t('saved.already', dup.name)); focusSaved(dup.id); return; }
+        openSavedEdit('', urlBaseName(url), url);
+    }
+
+    function openSavedEdit(id, name, url) {
+        savedEditing = id;
+        document.getElementById('saved-name').value = name;
+        document.getElementById('saved-url').value  = url;
+        document.getElementById('view-url').classList.add('editing');
+        UI.refreshFocusables();
+        UI.focusOn(document.getElementById('saved-name'));
+    }
+    /* quiet: closing on the way into the screen, nothing to put focus back on. */
+    function closeSavedEdit(quiet) {
+        var id = savedEditing;
+        savedEditing = null;
+        var view = document.getElementById('view-url');
+        if (!view.classList.contains('editing')) return;
+        view.classList.remove('editing');
+        UI.refreshFocusables();
+        if (!quiet) focusSaved(id, id ? 'saved-menu' : null);
+    }
+    function finishSavedEdit() {
+        var name = document.getElementById('saved-name').value;
+        var url  = document.getElementById('saved-url').value.trim();
+        if (!url) { UI.toast(I18n.t('url.enterFirst')); return; }
+        var s = savedEditing ? SavedStreams.update(savedEditing, name, url)
+                             : SavedStreams.add(name, url);
+        if (!s) return;
+        savedEditing = null;
+        document.getElementById('view-url').classList.remove('editing');
+        renderSavedStreams();
+        UI.toast(I18n.t('saved.saved', s.name));
+        focusSaved(s.id);
+    }
+
+    function openSavedMenu(id) {
+        var items = SavedStreams.list();
+        var at = -1;
+        for (var i = 0; i < items.length; i++) if (items[i].id === id) at = i;
+        if (at < 0) return;
+        var s = items[at];
+        savedMenuFor = id;
+        var opts = [{ code: 'edit', name: I18n.t('saved.edit') }];
+        if (at > 0)                opts.push({ code: 'up',   name: I18n.t('saved.moveUp') });
+        if (at < items.length - 1) opts.push({ code: 'down', name: I18n.t('saved.moveDown') });
+        opts.push({ code: 'remove', name: I18n.t('saved.remove') });
+        openPicker(s.name, opts, null, function (code) {
+            if (code === 'edit') {
+                setTimeout(function () { openSavedEdit(s.id, s.name, s.url); }, 0);
+                return;
+            }
+            if (code === 'remove') { confirmSavedRemove(s); return; }
+            SavedStreams.move(s.id, code === 'up' ? -1 : 1);
+            renderSavedStreams();
+            focusSaved(s.id, 'saved-menu');
+        });
+    }
+    function confirmSavedRemove(s) {
+        // The picker that asked closes once this returns; open the next one after.
+        setTimeout(function () {
+            openPicker(I18n.t('saved.removeConfirm', s.name), [
+                { code: 'remove', name: I18n.t('saved.remove') },
+                { code: 'keep',   name: I18n.t('common.cancel') }
+            ], 'keep', function (code) {
+                if (code === 'remove') {
+                    var items = SavedStreams.list(), next = null;
+                    for (var i = 0; i < items.length; i++)
+                        if (items[i].id === s.id) next = items[i + 1] || items[i - 1] || null;
+                    SavedStreams.remove(s.id);
+                    renderSavedStreams();
+                    UI.toast(I18n.t('saved.removed', s.name));
+                    focusSaved(next && next.id, 'saved-menu');
+                } else {
+                    focusSaved(s.id, 'saved-menu');
+                }
+            });
+        }, 0);
+    }
+
+    /* ── URL drop (paste from any device) ─────────────────────────────
+     * Pull the most recent URL the user pasted from their phone/tablet/laptop
+     * and play it. The field is filled first so the URL is visible if
+     * playback fails. Pairing (code + QR) lives in Settings. */
+    function fetchRemoteUrl() {
+        if (typeof UrlDrop === 'undefined') { UI.toast(I18n.t('url.dropUnavailable')); return; }
+        if (!NetworkAccess.check(UrlDrop.service(), I18n.t('cast.section'), fetchRemoteUrl)) return;
+        UI.toast(I18n.t('url.checking'));
+        UrlDrop.fetchLatest(function (err, url) {
+            if (err) {
+                if (typeof Debug !== 'undefined') Debug.error('url-drop: ' + err);
+                UI.toast(I18n.t('url.serviceDown'));
+                return;
+            }
+            if (!url) {
+                UI.toast(I18n.t('url.nothingWaiting'));
+                return;
+            }
+            var input = document.getElementById('url-input');
+            if (input) input.value = url;
+            UI.toast(I18n.t('url.gotIt'));
+            openUrl(url);
+        });
+    }
+
+    /* Pairing block in Settings: code + bare page URL + a locally-generated
+     * QR (encodes the page URL with the code in the hash, so scanning opens
+     * the device page already paired). QR is rendered offline — the code
+     * never leaves the TV via a third-party QR service. */
+    function renderPairingBlock() {
+        if (typeof UrlDrop === 'undefined') return;
+        var urlEl  = document.getElementById('pair-url');
+        var codeEl = document.getElementById('pair-code');
+        if (urlEl)  urlEl.textContent  = UrlDrop.pageUrl();
+        if (codeEl) codeEl.textContent = UrlDrop.code();
+
+        var qrEl = document.getElementById('pair-qr');
+        if (!qrEl) return;
+        if (typeof qrcode === 'undefined') { qrEl.textContent = ''; return; }
+        try {
+            var qr = qrcode(0, 'M');
+            qr.addData(UrlDrop.deviceUrl());
+            qr.make();
+            qrEl.innerHTML = '<img alt="' + escapeHtml(I18n.t('cast.qrAlt')) + '" ' +
+                'style="width:100%;height:100%;image-rendering:pixelated" src="' +
+                qr.createDataURL(8, 8) + '">';
+        } catch (e) {
+            if (typeof Debug !== 'undefined') Debug.error('pair-qr: ' + e);
+            qrEl.textContent = '';
+        }
+    }
+    function urlBaseName(url) {
+        try {
+            var p = url.split('?')[0].split('#')[0];
+            var seg = p.split('/').filter(Boolean);
+            return decodeURIComponent(seg[seg.length - 1] || url);
+        } catch (e) { return url; }
+    }
+
+    /* ── File browser ─────────────────────────────────────────────── */
+    function openBrowserAtRoot(focusPath) {
+        state.browseAtRoot = true;
+        state.browseDir   = null;
+        state.browsePinned = null;
+        state.listBack    = null;
+        // Emptied before the view comes up.  Listing the drives takes a
+        // moment, and until it was done the view showed the rows of
+        // whatever was listed last — Recently Played, Favorites, the drives
+        // themselves — with the cursor on the first of them (issue #181).
+        document.getElementById('browse-list').innerHTML = '';
+        UI.showView('view-browse'); state.view = 'browse';
+        document.getElementById('browse-title').textContent = I18n.t('browse.storage');
+        document.getElementById('browse-path').textContent = '/';
+
+        Browser.listRoots(function (err, roots) {
+            var ul = document.getElementById('browse-list');
+            ul.innerHTML = '';
+            if (err) {
+                ul.innerHTML = '<li><span class="icon">!</span><span class="name">' +
+                               err.message + '</span></li>';
+                return;
+            }
+            if (!roots.length) {
+                ul.innerHTML = '<li><span class="icon">i</span>'
+                             + '<span class="name">' + escapeHtml(I18n.t('browse.noStorage')) + '</span></li>';
+                return;
+            }
+            var focus = null;
+            roots.forEach(function (r, i) {
+                var li = document.createElement('li');
+                li.dataset.tag = 'root-' + i;
+                li.dataset.idx = i;
+                var pretty = prettifyRootName(r.name);
+                var isUsb  = /removable|usb/i.test(r.name);
+                li.innerHTML  =
+                    '<span class="icon">' + (isUsb ? '💾' : '📁') + '</span>' +
+                    '<span class="name">' + escapeHtml(pretty) + '</span>' +
+                    '<span class="meta">' + escapeHtml(r.fullPath) + '</span>';
+                li.addEventListener('click', function () {
+                    state.browseAtRoot = false;
+                    state.browseRoot   = { name: r.name, fullPath: r.fullPath };
+                    state.browseTrail  = [];
+                    listInto(r.dir);
+                });
+                ul.appendChild(li);
+                if (focusPath && String(r.fullPath).replace(/\/+$/, '') === focusPath.replace(/\/+$/, '')) focus = li;
+            });
+            UI.focusInList(ul, focus);
+        });
+    }
+
+    function listInto(dir, focusUri) {
+        if (!dir) return;
+        state.browseDir = dir;
+        state.listBack  = null;
+        document.getElementById('browse-title').textContent = dir.name || I18n.t('browse.folder');
+        document.getElementById('browse-path').textContent = dir.fullPath;
+
+        Browser.listDir(dir, function (err, entries) {
+            var ul = document.getElementById('browse-list');
+            ul.innerHTML = '';
+            if (err) {
+                ul.innerHTML = '<li><span class="icon">!</span><span class="name">'
+                             + err.message + '</span></li>';
+                return;
+            }
+            // The folder's cover picture, for music without art of its own —
+            // looked up before the filter, which may hide pictures.
+            var artName = FileTypes.folderArt(entries.map(function (e) { return e.isDir ? '' : e.name; }));
+            var art = null;
+            entries.forEach(function (e) { if (!e.isDir && e.name === artName) art = e.uri; });
+            // A video's picture and details file (issue #203) show with the
+            // video, not as rows of their own.
+            var meta = MediaMeta.forFolder(entries.map(function (e) { return e.isDir ? '' : e.name; }));
+            var byName = {};
+            entries.forEach(function (e) { if (!e.isDir) byName[e.name] = e; });
+            function locate(name) { var f = byName[name]; return f ? { uri: f.uri, src: f.file } : null; }
+            var filter = Settings.get('browseFilter'), showHidden = Settings.get('showHidden');
+            entries = entries.filter(function (e) {
+                return (showHidden || !FileTypes.isHidden(e.name)) && FileTypes.shown(filter, e.kind) &&
+                       (e.isDir || !meta.hides(e.name));
+            });
+            // Ordered list of playable media in this folder — the playlist
+            // that auto-play and next/prev walk through.
+            var playlist = entries
+                .filter(function (e) { return e.playable; })
+                .map(function (e) {
+                    return { uri: e.uri, title: e.name, subtitles: e.subtitles, file: e.file,
+                             art: e.kind === 'audio' ? art : null };
+                });
+            // …and the pictures, which the viewer steps through the same way.
+            var pictures = entries
+                .filter(function (e) { return e.kind === 'image'; })
+                .map(function (e) { return { uri: e.uri, title: e.name, size: e.size }; });
+            function backHere(uri) {
+                return function (last) {
+                    UI.showView('view-browse'); state.view = 'browse'; state.browseAtRoot = false;
+                    listInto(dir, (last && last.uri) || uri);
+                };
+            }
+
+            // On return from the player or viewer, focus the entry just
+            // shown unless it is finished; otherwise focus the file to
+            // continue with.
+            var hist = WatchHistory.snapshot();
+            if (!focusUri || hist.state(focusUri).finished)
+                focusUri = hist.continueAt(playlist.map(function (p) { return p.uri; })) || focusUri;
+
+            var focus = null, rows = [];   // rows whose duration is still unknown
+            entries.forEach(function (e) {
+                var li = document.createElement('li');
+                li.dataset.uri = e.uri || '';
+                li.dataset.dir = e.isDir ? '1' : '0';
+                var seen = e.playable ? hist.state(e.uri) : null;
+                var watched = !!(seen && seen.watched);
+                if (watched) li.classList.add('watched-item');
+                if (seen && seen.lastTs) li.dataset.seen = '1';   // enables the ◄ hint
+                if (e.isDir || e.playable) { li.dataset.history = '1'; li.dataset.name = e.name; }   // marks rows ◄ can forget
+                if (e.kind === 'other') li.classList.add('unopenable');
+                var progress = progressBar(seen);
+                var subBadge = (e.subtitles && e.subtitles.length)
+                    ? '<span class="meta">CC ×' + e.subtitles.length + '</span>'
+                    : '';
+                // Show the cached duration, if any; fillLengths() probes the others.
+                var media = e.playable ? MediaInfo.get(e) : null;
+                var length = media ? media.dur : null;
+                li.innerHTML =
+                    watchedIcon(watched, e.kind) +
+                    '<span class="name">' + escapeHtml(e.name) + progress + '</span>' +
+                    subBadge +
+                    (e.isDir ? '<span class="fav-mark">♥</span>' :
+                        (e.playable ? '<span class="meta length">' + (length ? fmtLength(length) : '') + '</span>' : '') +
+                        '<span class="meta">' + Browser.humanSize(e.size) + '</span>');
+                if (e.isDir) markFavoriteRow(li, usbFavorite(e.file, e.name));
+                else if (e.playable && !media) rows.push({ entry: e, li: li });
+                if (!e.isDir) MediaMeta.tag(li, meta.of(e.name), e.name, locate);
+                li.addEventListener('click', function () {
+                    switch (e.kind) {
+                        case 'dir':
+                            state.browseTrail.push(dir);
+                            listInto(e.file); return;
+                        case 'video': case 'audio':
+                            var idx = playlist.findIndex(function (p) { return p.uri === e.uri; });
+                            playFromList('browse', playlist, idx >= 0 ? idx : 0, dir);
+                            return;
+                        case 'image':
+                            state.view = 'viewer';
+                            Viewer.openImage(pictures,
+                                pictures.findIndex(function (p) { return p.uri === e.uri; }), backHere(e.uri));
+                            return;
+                        case 'text':
+                            state.view = 'viewer';
+                            Viewer.openText({ title: e.name, src: e.file, size: e.size }, backHere(e.uri));
+                            return;
+                        case 'playlist':
+                            openPlaylist({
+                                title:   e.name,
+                                read:    function (cb) { Browser.readHead(e.file, MAX_PLAYLIST_BYTES, cb); },
+                                resolve: function (ref) { return Playlist.resolveUrl(ref, e.uri); },
+                                // A local HLS manifest: what the browser always did with it.
+                                playAsStream: function () {
+                                    playFromList('browse', [{ uri: e.uri, title: e.name, file: e.file }], 0, dir);
+                                },
+                                back:    backHere(e.uri)
+                            });
+                            return;
+                    }
+                    UI.toast(I18n.t('browse.cantOpen'));
+                });
+                ul.appendChild(li);
+                if (focusUri && e.uri === focusUri) focus = li;
+            });
+            if (!ul.children.length)
+                ul.innerHTML = '<li><span class="icon">i</span><span class="name">' + escapeHtml(I18n.t('browse.empty')) + '</span></li>';
+            // Play all / Shuffle all on top when there are subfolders to
+            // take along (issue #159); focus stays on the first entry.
+            if (entries.some(function (e) { return e.isDir; })) {
+                focus = focus || ul.firstElementChild;
+                FolderPlay.addRows(ul, ul.firstElementChild, dir, usbMusic, function (tracks) {
+                    playFromList('browse', tracks, 0, dir);
+                });
+            }
+            markNowPlaying();
+            UI.focusInList(ul, focus);
+            fillLengths(rows);
+        });
+    }
+
+    /* One USB folder for FolderPlay: its subfolders and its music, each
+     * track with the folder's cover picture. */
+    function usbMusic(dir, cb) {
+        Browser.listDir(dir, function (err, entries) {
+            if (err) return cb(err);
+            var artName = FileTypes.folderArt(entries.map(function (e) { return e.isDir ? '' : e.name; }));
+            var art = null;
+            entries.forEach(function (e) { if (!e.isDir && e.name === artName) art = e.uri; });
+            var s = FolderPlay.split(entries);
+            cb(null, {
+                dirs:   s.dirs.map(function (e) { return e.file; }),
+                tracks: s.audio.map(function (e) { return { uri: e.uri, title: e.name, file: e.file, art: art }; })
+            });
+        });
+    }
+
+    /* Read the durations a folder listing didn't have cached, two files at
+     * a time, and write them into the rows.  Opening another listing
+     * cancels the previous queue. */
+    var lengthsRun = 0;
+    function fillLengths(rows) {
+        var run = ++lengthsRun, queue = rows.slice(), busy = 0, draining = false;
+        function one(row) {
+            busy++;
+            MediaInfo.lookup(row.entry, function (err, media) {
+                busy--;
+                if (run !== lengthsRun) return;
+                if (err && typeof Debug !== 'undefined') Debug.browse('header of ' + row.entry.name + ': ' + (err.message || err));
+                if (media && media.dur) row.li.querySelector('.length').textContent = fmtLength(media.dur);
+                next();
+            });
+        }
+        // Loop rather than recurse: lookup() may call back synchronously
+        // (unparsed containers).
+        function next() {
+            if (draining) return;
+            draining = true;
+            while (busy < 2 && queue.length && run === lengthsRun) one(queue.shift());
+            draining = false;
+        }
+        next();
+    }
+
+    /* ── Favorites (issue #140) ───────────────────────────────────── */
+    /* What pinning this local folder stores.  The virtual root it is on is
+     * kept when known, because `removable_…/Shows` resolves on every
+     * firmware where a bare /opt/media/… path may not. */
+    function usbFavorite(file, name) {
+        var fav = { kind: 'usb', path: (file && file.fullPath) || '', name: name || (file && file.name) || '' };
+        var root = state.browseRoot;
+        if (root && fav.path.indexOf(root.fullPath + '/') === 0) {
+            fav.root = root.name; fav.rootPath = root.fullPath;
+        }
+        return fav;
+    }
+    /* A folder row that ► can pin or unpin: what to pin rides on the row,
+     * the ♥ shows it is pinned. */
+    function markFavoriteRow(li, fav) {
+        if (!fav || !fav.path) return;
+        li.dataset.fav = JSON.stringify(fav);
+        li.classList.toggle('is-fav', !!Favorites.find(fav));
+    }
+    function favoriteWhere(f) {
+        if (f.kind === 'smb') {
+            var srv = SMB.serverById(f.srv);
+            return (srv && srv.host ? SMB.serverLabel(srv) : '\\\\?') + f.path.replace(/\//g, '\\');
+        }
+        if (f.kind === 'webdav') {
+            var dav = WebDAV.serverById(f.srv);
+            return (dav ? WebDAV.serverLabel(dav) : '?') + f.path;
+        }
+        return f.path;
+    }
+    /* focusId: the entry to put the cursor on, when coming back out of a
+     * pinned folder.  false when there is nothing to list. */
+    function openFavorites(focusId) {
+        var list = Favorites.list();
+        if (!list.length) { UI.toast(I18n.t('favorites.none')); return false; }
+        if (typeof Debug !== 'undefined') Debug.view('favorites');
+        UI.showView('view-browse'); state.view = 'browse'; state.browseAtRoot = true;
+        state.browseDir = null;
+        state.browsePinned = null;
+        state.listBack = null;
+        document.getElementById('browse-title').textContent = I18n.t('home.favorites');
+        document.getElementById('browse-path').textContent = '';
+        var ul = document.getElementById('browse-list'); ul.innerHTML = '';
+        var focus = null;
+        list.forEach(function (f) {
+            var li = document.createElement('li');
+            li.dataset.dir = '1';
+            li.dataset.favId = f.id;
+            if (focusId && f.id === focusId) focus = li;
+            // A folder wherever it is: the drive icon is for drives (issue #183).
+            li.innerHTML = '<span class="icon">📁</span>' +
+                           '<span class="name">' + escapeHtml(f.name) + '</span>' +
+                           '<span class="fav-mark">♥</span>' +
+                           '<span class="meta">' + escapeHtml(favoriteWhere(f)) + '</span>';
+            markFavoriteRow(li, f);
+            li.addEventListener('click', function () { openFavorite(f); });
+            ul.appendChild(li);
+        });
+        UI.focusInList(ul, focus);
+        return true;
+    }
+    /* Back out of a pinned folder: the Favorites list again, with the
+     * cursor on that folder (issue #183); Home when it was unpinned
+     * meanwhile and none are left. */
+    function backToFavorites(id) {
+        if (!openFavorites(id)) backToHome();
+    }
+    function openFavorite(f) {
+        if (typeof Debug !== 'undefined') Debug.action('favorite ' + f.kind + ' ' + f.path);
+        if (f.kind !== 'usb' && !NetworkAccess.checkFeature(f.name, function () { openFavorite(f); })) return;
+        function back() { backToFavorites(f.id); }
+        if (f.kind === 'smb') {
+            // The SMB browser takes over the view and BACK.  The pinned
+            // folder is the top of what it shows: Back there comes out to
+            // Favorites, not to the folder it sits in (issue #183).
+            state.view = 'home';
+            if (!SMB.openFolder(f.srv, f.path, back, true)) {
+                state.view = 'browse';
+                UI.toast(I18n.t('favorites.serverGone'));
+            }
+            return;
+        }
+        if (f.kind === 'webdav') {
+            state.view = 'home';
+            if (!WebDAV.openFolder(f.srv, f.path, back, true)) {
+                state.view = 'browse';
+                UI.toast(I18n.t('dav.serverGone'));
+            }
+            return;
+        }
+        openUsbFolder(f);
+    }
+    /* A pinned local folder: resolved through its virtual root first, by
+     * full path when the root is unknown or has gone.  When it is at
+     * neither, the drive may be mounted under another name than when the
+     * folder was pinned (USBDriveB1 then, USBDriveA1 now): the folder is
+     * looked for on the drives plugged in, and the entry updated to where
+     * it turned up (issue #181). */
+    function openUsbFolder(f) {
+        if (typeof tizen === 'undefined' || !tizen.filesystem) { UI.toast(I18n.t('favorites.folderGone')); return; }
+        var tries = [];
+        if (f.root && f.rootPath && f.path.indexOf(f.rootPath + '/') === 0)
+            tries.push(f.root + f.path.slice(f.rootPath.length));
+        tries.push(f.path);
+        function show(dir, root) {
+            state.browseAtRoot = false;
+            state.browseRoot   = root;
+            // Back from this folder goes to Favorites (browseUp).
+            state.browsePinned = { id: f.id, path: dir.fullPath };
+            state.browseTrail  = [];
+            UI.showView('view-browse'); state.view = 'browse';
+            listInto(dir);
+        }
+        function elsewhere() {
+            UsbPaths.drives(tizen.filesystem, function (drives) {
+                UsbPaths.locate(tizen.filesystem, drives, f.path, true, function (hit) {
+                    if (!hit) { UI.toast(I18n.t('favorites.folderGone')); return; }
+                    var root = { name: hit.drive.label, fullPath: hit.drive.fullPath };
+                    var path = hit.file.fullPath || '';
+                    var onRoot = !!root.fullPath && path.indexOf(root.fullPath + '/') === 0;
+                    if (typeof Debug !== 'undefined') Debug.browse('favorite ' + f.path + ' found at ' + path);
+                    if (path) Favorites.move(f.id, onRoot ? { path: path, root: root.name, rootPath: root.fullPath }
+                                                          : { path: path });
+                    show(hit.file, onRoot ? root : null);
+                });
+            });
+        }
+        (function next(i) {
+            if (i >= tries.length) { elsewhere(); return; }
+            try {
+                tizen.filesystem.resolve(tries[i], function (dir) {
+                    if (!dir || !dir.isDirectory) { next(i + 1); return; }
+                    show(dir, f.root && f.rootPath ? { name: f.root, fullPath: f.rootPath } : null);
+                }, function () { next(i + 1); }, 'r');
+            } catch (e) { next(i + 1); }
+        })(0);
+    }
+    /* Handle ◄ in a USB or SMB folder listing.  On a file, forget its
+     * watched mark and resume position.  On a folder, ask for confirmation,
+     * then forget the history of every file below it.  Return false unless
+     * the focused row comes from listInto or smb.js (data-history).  What
+     * is forgotten on a share is forgotten on the other TVs too when
+     * watched status is shared (js/watch-sync.js). */
+    function forgetWatchedRow() {
+        var li = document.querySelector('#browse-list li.focused');
+        if (!li || !li.dataset.history) return false;
+        var onShare = li.dataset.history === 'smb';
+        if (!onShare && (!li.dataset.uri || state.view !== 'browse' || !state.browseDir)) return false;
+        var dir = state.browseDir, uri = li.dataset.uri, name = li.dataset.name;
+        function redraw() { if (onShare) SMB.redraw(name); else listInto(dir, uri); }
+        if (li.dataset.dir === '0') {
+            if (!WatchHistory.forget([uri])) { UI.toast(I18n.t('watched.fileNothing')); return true; }
+            UI.toast(I18n.t('watched.fileForgotten', name));
+            WatchSync.push(uri);
+            redraw();
+            return true;
+        }
+        var below = onShare ? SMB.historyUnder(li.dataset.path)
+                            : WatchHistory.urisUnder(uri.replace(/\/+$/, '') + '/');
+        if (!below.length) { UI.toast(I18n.t('watched.nothing')); return true; }
+        openPicker(I18n.t('watched.forgetConfirm', name, below.length), [
+            { code: 'keep',   name: I18n.t('watched.keep') },
+            { code: 'forget', name: I18n.t('watched.forget') }
+        ], 'keep', function (val) {
+            if (val !== 'forget') return;
+            WatchHistory.forget(below);
+            UI.toast(I18n.t('watched.forgotten', name));
+            WatchSync.push(below[0]);
+            redraw();
+        });
+        return true;
+    }
+    /* ► on a folder row pins it to Favorites, or takes it off again; on the
+     * Favorites list itself ► takes the row away. */
+    function toggleFavoriteRow() {
+        var li = document.querySelector('#browse-list li.focused');
+        if (!li || !li.dataset.fav) return false;
+        var fav = null;
+        try { fav = JSON.parse(li.dataset.fav); } catch (e) { return false; }
+        var have = Favorites.find(fav);
+        if (have) {
+            Favorites.remove(have.id);
+            UI.toast(I18n.t('favorites.removed', have.name));
+            if (li.dataset.favId) {
+                var sibling = li.nextElementSibling || li.previousElementSibling;
+                li.parentNode.removeChild(li);
+                UI.refreshFocusables();
+                if (sibling) UI.focusOn(sibling); else backToHome();
+                return true;
+            }
+        } else {
+            have = Favorites.add(fav);
+            if (have) UI.toast(I18n.t('favorites.added', have.name));
+        }
+        li.classList.toggle('is-fav', !!Favorites.find(fav));
+        return true;
+    }
+    /* The rows Play acts on: files, channels and the Play all / Shuffle all
+     * rows.  Folders are left to OK, as in the TV's own file browser. */
+    var PLAY_ROWS = 'li[data-dir="0"]:not(.unopenable), li[data-channel], li.folder-play';
+    /* Play on a file row of the browse list does what OK does (issue #185).
+     * Return false when the focused row is not one Play acts on. */
+    function playFocusedRow() {
+        if (!browseShowing()) return false;
+        var li = document.querySelector('#browse-list li.focused');
+        if (!li || !li.matches(PLAY_ROWS)) return false;
+        li.click();
+        return true;
+    }
+    /* The browse list is on screen — also under the SMB browser, which
+     * draws into the same view without touching state.view. */
+    function browseShowing() {
+        var v = document.getElementById('view-browse');
+        return !!v && !v.classList.contains('hidden');
+    }
+
+    /* Go up a level, with the cursor on the folder that was listed.  From
+     * a pinned folder that is the Favorites list, from the top of a drive
+     * the list of drives (issue #183).  The folder above is the one the
+     * user came down through when that is known, else File.parent, else
+     * looked up by its path: File.parent is null two steps up on some
+     * firmware, which sent Back to the list of drives early (issue #200). */
+    function browseUp() {
+        if (state.browseAtRoot) { backToHome(); return; }
+        var here = state.browseDir && state.browseDir.fullPath;
+        var to = Browser.upTarget(here, state.browseRoot && state.browseRoot.fullPath,
+                                  state.browsePinned && state.browsePinned.path);
+        if (to === 'favorites') { backToFavorites(state.browsePinned.id); return; }
+        if (to === 'roots') { openBrowserAtRoot(state.browseRoot.fullPath); return; }
+        var from = state.browseDir;
+        var p = Browser.upTrail(state.browseTrail, here) || Browser.parentOf(from);
+        if (p) { listInto(p, Browser.avplayURI(from)); return; }
+        var up = Browser.parentPath(here), root = state.browseRoot, tries = [];
+        var rootPath = root ? String(root.fullPath || '').replace(/\/+$/, '') : '';
+        // Through the virtual root first, as for a pinned folder.
+        if (up && root && root.name && rootPath && (up + '/').indexOf(rootPath + '/') === 0)
+            tries.push(root.name + up.slice(rootPath.length));
+        if (up) tries.push(up);
+        (function next(i) {
+            if (i >= tries.length || typeof tizen === 'undefined' || !tizen.filesystem) { openBrowserAtRoot(here); return; }
+            try {
+                tizen.filesystem.resolve(tries[i], function (dir) {
+                    if (state.browseDir !== from || state.view !== 'browse') return;   // left meanwhile
+                    if (!dir || !dir.isDirectory) { next(i + 1); return; }
+                    listInto(dir, Browser.avplayURI(from));
+                }, function () { next(i + 1); }, 'r');
+            } catch (e) { next(i + 1); }
+        })(0);
+    }
+
+    function openRecent() {
+        var list = getRecent();
+        if (!list.length) { UI.toast(I18n.t('recent.none')); return; }
+        UI.showView('view-browse'); state.view = 'browse'; state.browseAtRoot = true;
+        state.browsePinned = null;
+        state.listBack = null;
+        document.getElementById('browse-title').textContent = I18n.t('home.recent');
+        document.getElementById('browse-path').textContent = '';
+        var ul = document.getElementById('browse-list'); ul.innerHTML = '';
+        var playlist = list.map(function (item) {
+            return { uri: item.uri, title: item.title, subtitles: item.subtitles, tagSrc: item.tagSrc, art: item.art };
+        });
+        // Until the USB files have been looked up (below), OK on a row
+        // waits for that rather than opening a path that may have moved.
+        var located = false, waiting = null, rows = [];
+        function play(entry) {
+            if (!located) { waiting = entry; return; }
+            var i = playlist.indexOf(entry);
+            if (i >= 0) playFromList('recent', playlist, i, null);
+        }
+        var hist = WatchHistory.snapshot();
+        playlist.forEach(function (entry) {
+            var li = document.createElement('li');
+            li.dataset.uri = entry.uri;
+            li.dataset.dir = '0';
+            // The same marks as in a folder: a check when watched, a bar
+            // when there is a position to continue from (issue #196).
+            var seen = hist.state(entry.uri);
+            if (seen.watched) li.classList.add('watched-item');
+            li.innerHTML = watchedIcon(seen.watched, 'recent') +
+                           '<span class="name">' + escapeHtml(entry.title) + progressBar(seen) + '</span>' +
+                           '<span class="meta">' + escapeHtml(entry.uri) + '</span>';
+            li.addEventListener('click', function () { play(entry); });
+            ul.appendChild(li);
+            rows.push({ li: li, entry: entry });
+        });
+        markNowPlaying();
+        UI.focusInList(ul);
+
+        /* A USB drive doesn't get the same mount every time it is plugged
+         * in (USBDriveA1, then USBDriveB1), and an entry keeps the path
+         * its file had when it was played.  Find each file on the drives
+         * that are there now; the stored list and these rows follow
+         * (issue #181).  A list without USB files is done at once. */
+        UsbPaths.relocate(typeof tizen !== 'undefined' ? tizen.filesystem : null,
+                          playlist.map(function (p) { return p.uri; }), function (moves) {
+            var n = Object.keys(moves).length;
+            if (n) {
+                if (typeof Debug !== 'undefined') Debug.browse('recent: ' + n + ' file(s) found under another USB mount');
+                // Read again: something may have played, and been added,
+                // while the drives were asked.
+                var stored = UsbPaths.relocateItems(getRecent(), moves);
+                if (stored.changed) setRecent(stored.list);
+            }
+            located = true;
+            // Another list has replaced this one in the meantime.
+            if (state.view !== 'browse' || !rows.length || rows[0].li.parentNode !== ul) return;
+            if (n) {
+                var seen = {}, focusLost = false;
+                rows.forEach(function (row) {
+                    var now = UsbPaths.relocateItems([row.entry], moves).list[0];
+                    for (var k in now) row.entry[k] = now[k];
+                    if (seen[row.entry.uri]) {
+                        // The same file as a row above, now that both are found.
+                        if (row.li.classList.contains('focused')) focusLost = true;
+                        if (waiting === row.entry) waiting = seen[row.entry.uri];
+                        playlist.splice(playlist.indexOf(row.entry), 1);
+                        ul.removeChild(row.li);
+                        return;
+                    }
+                    seen[row.entry.uri] = row.entry;
+                    row.li.dataset.uri = row.entry.uri;
+                    row.li.lastElementChild.textContent = row.entry.uri;
+                });
+                markNowPlaying();
+                if (focusLost) UI.focusInList(ul); else UI.refreshFocusables();
+            }
+            if (waiting) play(waiting);
+        });
+    }
+
+    /* ── Playlists (issue #110) ───────────────────────────────────────
+     * src: {
+     *   title,
+     *   read(cb)      — cb(err, Uint8Array) with the list's bytes,
+     *   resolve(ref)  — an entry's reference → the URI to play, or null,
+     *   playAsStream()— play the list itself (it's an HLS manifest),
+     *   back()        — where BACK goes from the list
+     * }
+     * Entries show in the browse view, grouped by group-title when the list
+     * has more than one group — a big IPTV list is thousands of channels,
+     * which is too many to scroll through, and too many for the TV to lay
+     * out in one go. */
+    var MAX_PLAYLIST_BYTES = 8 * 1024 * 1024;
+
+    function openPlaylist(src) {
+        state.listBack = null;
+        UI.showView('view-browse'); state.view = 'browse'; state.browseAtRoot = false;
+        document.getElementById('browse-title').textContent = src.title;
+        document.getElementById('browse-path').textContent = '';
+        var ul = document.getElementById('browse-list');
+        ul.innerHTML = '<li><span class="icon">…</span><span class="name">' +
+                       escapeHtml(I18n.t('playlist.reading')) + '</span></li>';
+        // BACK works while it loads too.
+        state.listBack = src.back;
+        var seq = ++playlistSeq;
+
+        src.read(function (err, bytes) {
+            // Left meanwhile: BACK clears listBack, other lists replace it.
+            if (seq !== playlistSeq || state.view !== 'browse' || state.listBack !== src.back) return;
+            var parsed = null;
+            if (!err) {
+                var d = TextDecode.decode(bytes);
+                if (!d.binary) parsed = Playlist.parse(d.text);
+            }
+            if (!parsed || parsed.hls) {
+                if (typeof Debug !== 'undefined')
+                    Debug.player('playlist ' + src.title + ': ' + (parsed ? 'HLS manifest' :
+                                 'unreadable (' + (err && err.message || 'binary') + ')') + ' → playing as a stream');
+                state.listBack = null;
+                src.playAsStream();
+                return;
+            }
+            var entries = [];
+            parsed.entries.forEach(function (e) {
+                var uri = src.resolve(e.ref);
+                if (uri) entries.push({ uri: uri, title: e.title, group: e.group, art: logoUrl(e.logo, src) });
+            });
+            if (typeof Debug !== 'undefined')
+                Debug.player('playlist ' + src.title + ': ' + entries.length + ' of ' +
+                             parsed.entries.length + ' entries playable');
+            if (!entries.length) {
+                ul.innerHTML = '<li><span class="icon">i</span><span class="name">' +
+                               escapeHtml(I18n.t('playlist.empty')) + '</span></li>';
+                return;
+            }
+            state.playlistView = { src: src, entries: entries, group: null, filter: '' };
+            document.getElementById('playlist-filter').value = '';
+            renderPlaylist();
+        });
+    }
+    var playlistSeq = 0;
+
+    /* The groups, or one group's entries (all entries when there's only one
+     * group), or — while the filter has text — the matching entries of every
+     * group.  focusUri puts the cursor back on the entry just played;
+     * keepFocus leaves it in the filter field while the user types. */
+    function renderPlaylist(focusUri, keepFocus) {
+        var pv = state.playlistView;
+        if (!pv) return;
+        var groups = Playlist.groups(pv.entries);
+        var grouped = groups.length > 1;
+        var query = foldText(pv.filter || '');
+        if (!keepFocus) { UI.showView('view-browse'); state.view = 'browse'; state.browseAtRoot = false; }
+        document.getElementById('browse-title').textContent = pv.src.title;
+        document.getElementById('browse-path').textContent = query ? '' :
+            grouped && pv.group !== null ? groupName(pv.group) : '';
+        var ul = document.getElementById('browse-list');
+        ul.innerHTML = '';
+        var focus = null;
+        if (logoObserver) { logoObserver.disconnect(); logoObserver = null; }
+
+        if (grouped && pv.group === null && !query) {
+            state.listBack = pv.src.back;
+            groups.forEach(function (g) {
+                var li = document.createElement('li');
+                li.dataset.dir = '1';
+                li.dataset.playlist = '1';
+                li.innerHTML = '<span class="icon">📁</span>' +
+                               '<span class="name">' + escapeHtml(groupName(g.name)) + '</span>' +
+                               '<span class="meta">' + g.count + '</span>';
+                li.addEventListener('click', function () { pv.group = g.name; renderPlaylist(); });
+                ul.appendChild(li);
+                if (focusUri === 'group:' + g.name) focus = li;
+            });
+        } else {
+            // Back clears the filter before it leaves the group or the list.
+            state.listBack = query ? clearPlaylistFilter
+                : grouped
+                ? function () { var was = pv.group; pv.group = null; renderPlaylist('group:' + was); }
+                : pv.src.back;
+            var items = pv.entries.filter(function (e) {
+                if (query) return foldText(e.title).indexOf(query) >= 0 ||
+                                  (grouped && foldText(groupName(e.group)).indexOf(query) >= 0);
+                return !grouped || (e.group || '') === pv.group;
+            });
+            // What the keyboard really typed, for a layout that doesn't find
+            // what it should (Cyrillic was reported, issue #126).
+            if (query && typeof Debug !== 'undefined')
+                Debug.info('playlist filter ' + describeText(pv.filter) + ' (' + (lastFilterEvent || '?') +
+                           '): ' + items.length + ' of ' + pv.entries.length);
+            if (!items.length) {
+                ul.innerHTML = '<li data-playlist="1"><span class="icon">i</span><span class="name">' +
+                               escapeHtml(I18n.t('playlist.noMatches', pv.filter.trim())) + '</span></li>';
+            }
+            items.forEach(function (e, i) {
+                var li = document.createElement('li');
+                li.dataset.playlist = '1';
+                li.dataset.uri = e.uri;
+                li.dataset.channel = e.title;
+                if (e.art) li.dataset.logo = e.art;
+                li.innerHTML = '<span class="icon channel-icon"><span class="glyph">' + FileTypes.icon(entryKind(e)) + '</span></span>' +
+                               '<span class="name">' + escapeHtml(e.title) + '</span>' +
+                               (query && grouped ? '<span class="meta">' + escapeHtml(groupName(e.group)) + '</span>' : '') +
+                               '<span class="saved-mark">★</span>';
+                li.classList.toggle('is-saved', !!SavedStreams.findByUrl(e.uri));
+                li.addEventListener('click', function () {
+                    state.listBack = null;
+                    playFromList('playlist', items, i, null);
+                });
+                ul.appendChild(li);
+                if (focusUri && e.uri === focusUri) focus = li;
+            });
+        }
+        markNowPlaying();
+        loadLogos(ul);
+        if (keepFocus) UI.refreshFocusables();
+        else UI.focusInList(ul, focus);
+    }
+
+    /* The playlist filter (issue #122): what's typed matches anywhere in a
+     * title, folded the same way on both sides (Playlist.foldText), across
+     * every group.  Redrawn a moment after typing stops, so a 10 000-channel
+     * list keeps up. */
+    var foldText = Playlist.foldText;
+    /* `"Спорт" [U+0421 U+043F …]`: text with its code points, for the log —
+     * the one way to see what a keyboard layout really put in a field. */
+    function describeText(s) {
+        s = String(s || '');
+        var cps = [];
+        for (var i = 0; i < s.length && i < 16; i++)
+            cps.push('U+' + ('000' + s.charCodeAt(i).toString(16).toUpperCase()).slice(-4));
+        return JSON.stringify(s) + ' [' + cps.join(' ') + (s.length > 16 ? ' …' : '') + ']';
+    }
+    var filterTimer = null, lastFilterEvent = '';
+    function onPlaylistFilterInput(ev) {
+        lastFilterEvent = (ev && ev.type) || '';
+        clearTimeout(filterTimer);
+        filterTimer = setTimeout(function () {
+            var pv = state.playlistView;
+            var input = document.getElementById('playlist-filter');
+            if (!pv || state.view !== 'browse' || pv.filter === input.value) return;
+            pv.filter = input.value;
+            renderPlaylist(null, true);
+        }, 250);
+    }
+    function clearPlaylistFilter() {
+        var pv = state.playlistView;
+        clearTimeout(filterTimer);
+        document.getElementById('playlist-filter').value = '';
+        if (!pv) return;
+        pv.filter = '';
+        renderPlaylist();
+    }
+    /* The field only while a playlist is listed; every browse list is drawn
+     * into the same <ul>, which also tells the ► and ◄ hints when to show. */
+    function watchPlaylistList() {
+        var ul = document.getElementById('browse-list');
+        var hint = document.getElementById('hint-save');
+        var hintFav = document.getElementById('hint-fav');
+        var hintForget = document.getElementById('hint-forget');
+        var hintPlay = document.getElementById('hint-play');
+        var filter = document.getElementById('playlist-filter-wrap');
+        var input = document.getElementById('playlist-filter');
+        // Not every keyboard layout reports typing as `input` on every
+        // firmware (Cyrillic was reported not to filter, issue #126), so
+        // every event that can follow a change is heard; the handler only
+        // redraws when the text actually differs.
+        if (input) ['input', 'change', 'keyup', 'compositionend'].forEach(function (ev) {
+            input.addEventListener(ev, onPlaylistFilterInput);
+        });
+        if (!ul || typeof MutationObserver === 'undefined') return;
+        new MutationObserver(function () {
+            if (hintPlay) hintPlay.classList.toggle('hidden', !ul.querySelector(PLAY_ROWS));
+            if (hint) hint.classList.toggle('hidden', !ul.querySelector('li[data-channel]'));
+            if (hintFav) hintFav.classList.toggle('hidden', !ul.querySelector('li[data-fav]'));
+            // Also show it for folders, since files below them may have history.
+            if (hintForget) hintForget.classList.toggle('hidden', !ul.querySelector('li[data-seen], li[data-history][data-dir="1"]'));
+            if (filter) filter.classList.toggle('hidden', !ul.querySelector('li[data-playlist]'));
+        }).observe(ul, { childList: true });
+    }
+
+    /* Channel logos (tvg-logo, issue #123).  A relative one sits beside the
+     * list, like the streams; only web addresses are kept, which covers
+     * the list's own folder on SMB too (the service serves it over http). */
+    function logoUrl(logo, src) {
+        if (!logo) return null;
+        var u = /^https?:/i.test(logo) ? logo : src.resolve(logo);
+        if (!NetworkAccess.allows(u)) return null;   // <img> loads bypass the XHR check, so check here
+        return u && /^https?:/i.test(u) ? u : null;
+    }
+    /* A list of thousands of channels mustn't fetch thousands of pictures:
+     * a logo is fetched once its row scrolls near the screen.  Until it has
+     * loaded, and for good when it can't, the row keeps its plain icon. */
+    var logoObserver = null;
+    var LOGOS_WITHOUT_OBSERVER = 40;
+    function loadLogos(ul) {
+        var rows = ul.querySelectorAll('li[data-logo]');
+        if (!rows.length) return;
+        if (typeof IntersectionObserver === 'undefined') {
+            for (var i = 0; i < rows.length && i < LOGOS_WITHOUT_OBSERVER; i++) showLogo(rows[i]);
+            return;
+        }
+        logoObserver = new IntersectionObserver(function (seen, obs) {
+            seen.forEach(function (s) {
+                if (!s.isIntersecting) return;
+                obs.unobserve(s.target);
+                showLogo(s.target);
+            });
+        }, { root: ul, rootMargin: '400px 0px' });
+        for (var j = 0; j < rows.length; j++) logoObserver.observe(rows[j]);
+    }
+    function showLogo(li) {
+        var slot = li.querySelector('.channel-icon');
+        if (!slot || slot.querySelector('img')) return;
+        var img = document.createElement('img');
+        img.alt = '';
+        img.onload  = function () { slot.classList.add('has-logo'); };
+        img.onerror = function () { if (img.parentNode) img.parentNode.removeChild(img); };
+        img.src = li.dataset.logo;
+        slot.appendChild(img);
+    }
+    function groupName(g) { return g || I18n.t('playlist.ungrouped'); }
+
+    /* Right on a channel row puts it on Saved streams, or takes it off
+     * again (issue #121), so a few channels out of a big IPTV list play
+     * straight from the URL screen.  The ★ shows which are on it. */
+    function toggleSavedChannel() {
+        var li = document.querySelector('#browse-list li.focused');
+        if (!li || li.dataset.channel == null) return false;
+        var s = SavedStreams.findByUrl(li.dataset.uri);
+        if (s) {
+            SavedStreams.remove(s.id);
+            UI.toast(I18n.t('saved.removed', s.name));
+        } else {
+            s = SavedStreams.add(li.dataset.channel, li.dataset.uri);
+            if (s) UI.toast(I18n.t('saved.saved', s.name));
+        }
+        li.classList.toggle('is-saved', !!SavedStreams.findByUrl(li.dataset.uri));
+        return true;
+    }
+
+    /* A stream URL has no extension more often than not; call it video. */
+    function entryKind(e) {
+        var k = FileTypes.kind(String(e.uri).split('?')[0]);
+        return k === 'audio' ? 'audio' : 'video';
+    }
+
+    /* The bytes behind a URL, for a playlist typed on the URL screen.  A
+     * plain GET: an IPTV panel rarely answers Range requests. */
+    function fetchBytes(url, cb) {
+        var done = false;
+        function finish(err, bytes) { if (!done) { done = true; cb(err, bytes); } }
+        try {
+            var x = new XMLHttpRequest();
+            x.open('GET', url, true);
+            x.responseType = 'arraybuffer';
+            x.timeout = 20000;
+            x.onload = function () {
+                if (x.status < 200 || x.status >= 300) { finish(new Error('HTTP ' + x.status)); return; }
+                var b = new Uint8Array(x.response || new ArrayBuffer(0));
+                finish(null, b.length > MAX_PLAYLIST_BYTES ? b.subarray(0, MAX_PLAYLIST_BYTES) : b);
+            };
+            x.onerror   = function () { finish(new Error('network error')); };
+            x.ontimeout = function () { finish(new Error('timed out')); };
+            x.send();
+        } catch (e) { finish(e); }
+    }
+
+    /* ── Standby handling (issue #42) ────────────────────────────────
+     * Tizen sends `visibilitychange` when the TV screen turns off / the app
+     * gets hidden by another surface.  AVPlay's session doesn't survive
+     * that reliably (see the standbySnapshot comment above); we tear down
+     * on hidden and, on wake, re-open the same file with the saved
+     * subtitles list and defer a seek-to-position + pause until the new
+     * session actually reaches PLAYING (handled in the onstatechange
+     * listener). */
+    function onVisibilityChange() {
+        if (document.visibilityState === 'hidden') {
+            if ((state.view !== 'player' && !state.background) || !state.playingUri) return;
+            var subs = [];
+            var cur = state.playlist[state.playlistIndex];
+            if (cur && cur.subtitles) subs = cur.subtitles;
+            standbySnapshot = {
+                uri:       state.playingUri,
+                title:     state.playingTitle,
+                subtitles: subs,
+                // Preserve the live Tizen File object for standby resumes;
+                // it carries size/path APIs used by incremental extraction.
+                file:      cur && cur.file ? cur.file : null,
+                tagSrc:    cur && cur.tagSrc ? cur.tagSrc : null,
+                background: state.background,
+                pos:       Player.currentTime() || 0,
+                paused:    Player.state() === 'PAUSED'
+            };
+            if (typeof Debug !== 'undefined')
+                Debug.player('visibility=hidden: snapshot pos=' + standbySnapshot.pos + 'ms paused=' + standbySnapshot.paused);
+            // Persist the exact position too — if the TV never wakes back
+            // into the app, the next launch still resumes from here.
+            WatchHistory.saveResumePos(state.playingUri, standbySnapshot.pos, lastProgress.duration);
+            // Straight away, not after push()'s delay: the TV is going to sleep.
+            if (Settings.get('sharedHistory')) {
+                var onShare = SMB.historyRef(state.playingUri);
+                if (onShare) WatchSync.sync(onShare.srv);
+            }
+            try { Player.stop(); } catch (e) {}
+        } else if (document.visibilityState === 'visible') {
+            if (!standbySnapshot) return;
+            var ss = standbySnapshot; standbySnapshot = null;
+            if (typeof Debug !== 'undefined')
+                Debug.player('visibility=visible: restoring ' + ss.uri + ' at ' + ss.pos + 'ms');
+            playUri(ss.uri, ss.title, {
+                subtitles: ss.subtitles,
+                file:      ss.file,
+                tagSrc:    ss.tagSrc,
+                background: ss.background,
+                resume:    { pos: ss.pos, paused: ss.paused }
+            });
+        }
+    }
+
+    /* ── Common: open a URI in player view ────────────────────────── */
+    var openWatchdog = null;
+    function playUri(uri, title, opts) {
+        opts = opts || {};
+        if (!NetworkAccess.check(uri, title, function () { playUri(uri, title, opts); })) return;
+        if (typeof Debug !== 'undefined') Debug.player('playUri uri=' + uri + '  title=' + title);
+
+        /* Issue #78: a file opened from a list or the URL screen that has a
+         * saved position asks Continue / Start over first (Settings → Resume
+         * playback = Ask).  The prompt runs BEFORE anything below touches
+         * player state, so BACK / Cancel simply leaves the user where they
+         * were.  Next/Prev, auto-play and standby wakes never ask. */
+        if (opts.askResume && !opts.resume &&
+            Settings.get('resumeMode') === 'ask' && WatchHistory.resumePosFor(uri)) {
+            var again = {};
+            for (var k in opts) again[k] = opts[k];
+            again.askResume = false;
+            openPicker(title || uri, [
+                { code: 'continue', name: I18n.t('resume.continueFrom', fmtTime(WatchHistory.resumePosFor(uri))) },
+                { code: 'restart',  name: I18n.t('resume.restart') }
+            ], 'continue', function (val) {
+                again.fromStart = (val === 'restart');
+                playUri(uri, title, again);
+            });
+            return;
+        }
+        // Reset the once-per-file gate so applyLanguagePreferences runs for
+        // the new file (and not for the previous file).
+        prefsAppliedFor = null;
+        lastProgress = { time: 0, duration: 0 };
+        lastResumeSaveAt = 0;
+        durationNoted = false;
+        prevRestartLit = false;
+        resetScrub();          // a scrub/settle from the previous file must
+                               // not freeze the new file's progress bar
+
+        /* Seek-once-playing (applied in the onstatechange('playing')
+         * handler): a standby wake passes an explicit resume point via
+         * opts.resume; otherwise fall back to the persisted last-watched
+         * position so a reopened file continues where the user left off.
+         * Always assigned, so a stale pendingResume from a restore that
+         * never reached PLAYING can't leak into the next file. */
+        if (opts.resume) {
+            pendingResume = { pos: opts.resume.pos, paused: opts.resume.paused };
+        } else if (opts.fromStart || Settings.get('resumeMode') === 'never') {
+            // Starting over: drop the saved position so the file also opens
+            // clean next time (until playback saves a new one).
+            WatchHistory.clearResumePos(uri);
+            WatchSync.push(uri);
+            pendingResume = null;
+        } else {
+            var resumeAt = WatchHistory.resumePosFor(uri);
+            pendingResume = resumeAt
+                ? { pos: Math.max(0, resumeAt - RESUME_BACKOFF_MS), paused: false, announce: true }
+                : null;
+        }
+
+        state.playingUri = uri;
+        state.playingTitle = title || uri;
+        state.directFallback = null;
+        updateNextPrevButtons();
+        // In the background (next track while browsing) the screen stays
+        // where the user is; only the mini-player follows along.
+        if (opts.background) {
+            state.background = true;
+        } else {
+            state.background = false;
+            UI.showView('view-player'); state.view = 'player';
+            if (typeof Debug !== 'undefined') Debug.view('player');
+        }
+
+        document.getElementById('osd-title').textContent = title || uri;
+        updateOsdCount();
+        updateOsdHdr(true);
+        var isAudio = FileTypes.kind(title || '') === 'audio' ||
+                      FileTypes.kind(String(uri).split('?')[0]) === 'audio';
+        document.getElementById('audio-card').classList.toggle('hidden', !isAudio);
+        document.getElementById('audio-title').textContent = isAudio ? (title || uri) : '';
+        state.playingIsAudio = isAudio;
+        showAudioTags(isAudio ? uri : null, opts);
+        updateMiniPlayer();
+        markNowPlaying();
+        // Through showOSD when the player is on screen, so the cursor lands
+        // on play/pause.  The view was switched above with the controls
+        // still hidden, so nothing in it could take the cursor yet, and OK
+        // in the first seconds went to the list row the file was opened
+        // from: the file opened again, or asked Continue / Start over
+        // (issue #178).
+        if (opts.background) {
+            document.getElementById('osd-top').classList.remove('hidden');
+            document.getElementById('osd-bottom').classList.remove('hidden');
+        } else {
+            showOSD(true);
+        }
+        showSpinner(I18n.t('player.openingShort'));
+        hideError();
+
+        // Defer slightly so the <object> element is laid out before AVPlay
+        // tries to bind to it.  No need to call setDisplayRect here — AVPlay
+        // is in an idle state before open() and would error with INVALID_STATE.
+        // The proper setDisplayRect happens after prepareAsync succeeds.
+        setTimeout(function () {
+            // A USB / internal file may be routed through the paired transcode
+            // server (for surround, or a codec the TV can't decode), and with
+            // smart routing a share file the server would only remux skips it.
+            // That changes which URL AVPlay opens, not the identity of what's
+            // playing — `uri` stays the key for recents, resume, watched and
+            // subtitle lookup, and the resolver hands back `uri` unchanged
+            // whenever routing isn't on or isn't available.
+            var resolve = (typeof TranscodeServer !== 'undefined' && TranscodeServer.resolvePlaybackUri)
+                ? TranscodeServer.resolvePlaybackUri
+                : function (u, done) { done(u); };
+            resolve(uri, function (openUrl, route) {
+                // Arming the relay or probing is async; the user may have
+                // backed out or started something else in the meantime.
+                if (state.playingUri !== uri) return;
+                state.directFallback = (route && route.fallback)
+                    ? { uri: uri, title: title, opts: opts } : null;
+                if (openUrl !== uri && typeof Debug !== 'undefined')
+                    Debug.player((state.directFallback ? 'smart routing: playing directly → '
+                                                       : 'routing through transcode server → ') + openUrl);
+                Player.open(openUrl, {
+                    title:     title,
+                    subtitles: opts.subtitles || [],
+                    file:      opts.file || null,
+                    // Where embedded subtitles are read from.  On the direct
+                    // route that's the file itself — `uri` would be the
+                    // server's /play URL, and reading it starts a transcode.
+                    sourceUri: state.directFallback ? openUrl : uri
+                });
+            });
+        }, 50);
+
+        // Watchdog: detect two failure modes —
+        //   1. AVPlay never reaches PLAYING within 20 s (stuck in IDLE/READY)
+        //   2. AVPlay reports PLAYING but currentTime stays at 0 for 10 s
+        //      AND we're not buffering — i.e. a real codec stall, not a
+        //      slow source still filling its buffer (common on the SMB
+        //      proxy path for small or oddly-laid-out files).
+        clearInterval(openWatchdog);
+        var watchdogStart = Date.now();
+        openWatchdog = setInterval(function () {
+            var elapsed = Date.now() - watchdogStart;
+            var state   = Player.state();
+            var time    = Player.currentTime();
+            var buffering  = (typeof Player.isBuffering === 'function') ? Player.isBuffering() : false;
+            var lastBuffer = (typeof Player.lastBufferingMs === 'function') ? Player.lastBufferingMs() : 0;
+            var bufferingRecent = buffering || (lastBuffer && Date.now() - lastBuffer < 5000);
+
+            if (elapsed > 20000 && state !== 'PLAYING' && state !== 'PAUSED' && !bufferingRecent) {
+                clearInterval(openWatchdog);
+                if (retryThroughServer('stuck loading, AVPlay state ' + state)) return;
+                showError(I18n.t('player.stuck', state), 'codec');
+                return;
+            }
+            if (elapsed > 10000 && state === 'PLAYING' && (!time || time === 0) && !bufferingRecent) {
+                clearInterval(openWatchdog);
+                if (retryThroughServer('playhead not advancing')) return;
+                showError(I18n.t('player.stalled'));
+                return;
+            }
+            if (state === 'PLAYING' && time > 0) {
+                // We're actually progressing — disarm.
+                clearInterval(openWatchdog);
+            }
+        }, 1000);
+
+        pushRecent({ uri: uri, title: title || uri, subtitles: opts.subtitles, tagSrc: opts.tagSrc, art: folderArtFor(uri) });
+        scheduleOSDHide();
+    }
+
+    /* ── Now playing: tags and cover art (issue #105) ────────────────
+     * Read out of the head of the file itself — the USB File, or the share
+     * file straight off the smbproxy even when the transcode server is the
+     * one playing it (its HLS carries no tags).  A stream URL with no music
+     * extension is left alone: it may be a live radio that never ends. */
+    var tagSeq = 0, artUrl = null;
+    var TAG_FIRST_READ = 128 * 1024;
+
+    function tagSourceFor(uri, opts) {
+        if (opts.tagSrc) return opts.tagSrc;
+        if (opts.file)   return opts.file;
+        var s = String(uri || '');
+        if (typeof SMB !== 'undefined' && SMB.isStreamUrl && SMB.isStreamUrl(s)) return s;
+        if (typeof WebDAV !== 'undefined' && WebDAV.isStreamUrl && WebDAV.isStreamUrl(s)) return s;
+        if (/^file:/i.test(s)) return s;
+        if (/^https?:/i.test(s) && FileTypes.kind(s.split('?')[0].split('#')[0]) === 'audio') return s;
+        return null;
+    }
+
+    /* The folder's cover picture (cover.jpg …) the list put on this file,
+     * if it is the one playing; shown when the file carries no art itself. */
+    function folderArtFor(uri) {
+        var cur = state.playlist[state.playlistIndex];
+        return cur && cur.uri === uri && cur.art ? cur.art : null;
+    }
+
+    function showAudioTags(uri, opts) {
+        var seq = ++tagSeq;
+        setCoverArt(null);
+        document.getElementById('audio-sub').textContent = '';
+        var folderArt = uri ? folderArtFor(uri) : null;
+        var src = uri ? tagSourceFor(uri, opts || {}) : null;
+        if (!src || typeof AudioTags === 'undefined') {
+            if (folderArt) setCoverArt({ url: folderArt });
+            return;
+        }
+        var want = TAG_FIRST_READ;
+        (function read(round) {
+            Browser.readHead(src, want, function (err, bytes, total) {
+                if (seq !== tagSeq) return;   // another file started meanwhile
+                if (err) {
+                    if (typeof Debug !== 'undefined') Debug.player('tags: read failed: ' + (err.message || err));
+                    if (folderArt) setCoverArt({ url: folderArt });
+                    return;
+                }
+                var t = AudioTags.parse(bytes);
+                // Cover art bigger than the first read: go again for the rest.
+                if (t.need && t.need > bytes.length && round < 3 &&
+                    !(total && bytes.length >= total) && bytes.length >= want) {
+                    want = t.need;
+                    read(round + 1);
+                    return;
+                }
+                if (!t.picture && folderArt) t.picture = { url: folderArt };
+                applyAudioTags(t);
+            });
+        })(0);
+    }
+
+    function applyAudioTags(t) {
+        var artist = t.artist || t.albumArtist || '';
+        if (typeof Debug !== 'undefined')
+            Debug.player('tags: ' + JSON.stringify({ title: t.title, artist: artist, album: t.album,
+                                                     art: t.picture ? (t.picture.url || t.picture.bytes.length) : 0 }));
+        if (t.title) {
+            document.getElementById('audio-title').textContent = t.title;
+            document.getElementById('osd-title').textContent = (artist ? artist + ' — ' : '') + t.title;
+        }
+        document.getElementById('audio-sub').textContent =
+            [artist, t.album].filter(Boolean).join('  ·  ');
+        if (t.picture) setCoverArt(t.picture);
+        updateMiniPlayer();
+    }
+
+    /* pic: { bytes, mime } out of the file's tags, made into a blob: URL
+     * that is released again with the next file — or { url } of the
+     * folder's cover picture. */
+    function setCoverArt(pic) {
+        var img = document.getElementById('audio-art');
+        var note = document.getElementById('audio-note');
+        if (artUrl) { try { URL.revokeObjectURL(artUrl); } catch (e) {} artUrl = null; }
+        img.onerror = null;
+        img.removeAttribute('src');
+        img.classList.add('hidden');
+        note.classList.remove('hidden');
+        if (!pic) return;
+        var src = pic.url;
+        if (!src) {
+            try {
+                src = artUrl = URL.createObjectURL(new Blob([pic.bytes], { type: pic.mime }));
+            } catch (e) { return; }
+        }
+        // A picture the TV can't decode leaves the note up.
+        img.onload  = function () { img.classList.remove('hidden'); note.classList.add('hidden'); updateMiniPlayer(); };
+        img.onerror = function () { setCoverArt(null); };
+        img.src = src;
+    }
+
+    /* Smart routing sent this share file straight to AVPlay and it never
+     * started: remember that, and replay it through the transcode server —
+     * where it would have gone without smart routing (issue #87).  Only
+     * before anything has played; past that an error is about the file or
+     * the network, not the route. */
+    function retryThroughServer(why) {
+        var fb = state.directFallback;
+        if (!fb || fb.uri !== state.playingUri || lastProgress.time > 0) return false;
+        state.directFallback = null;
+        clearInterval(openWatchdog);
+        if (typeof Debug !== 'undefined')
+            Debug.player('smart routing: direct play failed (' + why + ') — retrying through the transcode server');
+        if (typeof TranscodeServer !== 'undefined' && TranscodeServer.markDirectFailed)
+            TranscodeServer.markDirectFailed(fb.uri);
+        try { Player.stop(); } catch (e) {}
+        UI.toast(I18n.t('player.viaServer'));
+        var again = {};
+        for (var k in fb.opts) again[k] = fb.opts[k];
+        again.askResume = false;   // already answered for this open
+        playUri(fb.uri, fb.title, again);
+        return true;
+    }
+
+    /* ── Playlist navigation (auto-play + next/prev) ──────────────── */
+    /* Fisher-Yates on a copy.  When shuffle is on we still put the user's
+     * clicked item at index 0 so playback starts with what they picked and
+     * only *subsequent* items are randomized — matches how music apps
+     * behave when you tap a specific track with shuffle enabled. */
+    function shufflePlaylist(list, keepFirstIdx) {
+        var out = list.slice();
+        for (var i = out.length - 1; i > 0; i--) {
+            var j = Math.floor(Math.random() * (i + 1));
+            var tmp = out[i]; out[i] = out[j]; out[j] = tmp;
+        }
+        if (keepFirstIdx >= 0 && keepFirstIdx < list.length) {
+            var pinned = list[keepFirstIdx];
+            var cur = out.indexOf(pinned);
+            if (cur > 0) { out[cur] = out[0]; out[0] = pinned; }
+        }
+        return out;
+    }
+    function playFromList(origin, playlist, idx, dir, back) {
+        // OK on the song that's playing on in the background: back to it,
+        // not a restart.
+        var picked = playlist && playlist[idx];
+        if (state.background && picked && picked.uri === state.playingUri) { restorePlayer(); return; }
+        state.origin        = origin;
+        state.originDir     = dir;
+        state.originBack    = back || null;
+        if (Settings.get('shuffle') && playlist && playlist.length > 1) {
+            state.playlist      = shufflePlaylist(playlist, idx);
+            state.playlistIndex = 0;
+        } else {
+            state.playlist      = playlist || [];
+            state.playlistIndex = idx;
+        }
+        var item = state.playlist[state.playlistIndex];
+        if (!item) return;
+        playUri(item.uri, item.title, { subtitles: item.subtitles || [], file: item.file || null, tagSrc: item.tagSrc || null, askResume: true });
+    }
+    /* The next (+1) or previous (−1) item to play, wrapping round under
+     * repeat-all, or -1.  In the background only music counts: a video in
+     * the same folder would play on behind the list with nobody seeing it. */
+    function stepIndex(dir) {
+        var n = state.playlist.length, i = state.playlistIndex;
+        if (i < 0 || !n) return -1;
+        var wrap = Settings.get('repeatMode') === 'all';
+        for (var k = 0; k < n; k++) {
+            i += dir;
+            if (i < 0 || i >= n) {
+                if (!wrap) return -1;
+                i = (i + n) % n;
+            }
+            if (i === state.playlistIndex) return -1;   // all the way round
+            var it = state.playlist[i];
+            // A DLNA title has no extension; its URL usually does.
+            if (!state.background || FileTypes.kind(it.title || '') === 'audio' ||
+                FileTypes.kind(String(it.uri).split('?')[0]) === 'audio') return i;
+        }
+        return -1;
+    }
+    function playNext(isAuto) {
+        var ni = stepIndex(+1);
+        if (ni < 0) return false;
+        var item = state.playlist[ni];
+        state.playlistIndex = ni;
+        if (isAuto) UI.toast(I18n.t('player.upNext', item.title));
+        playUri(item.uri, item.title, { subtitles: item.subtitles || [], file: item.file || null, tagSrc: item.tagSrc || null,
+                                        background: state.background });
+        return true;
+    }
+    /* OSD Prev / MediaTrackPrevious: restart the current file when we're
+     * past the first few seconds, otherwise go to the previous item.  A
+     * second press right after a restart therefore lands on the previous
+     * item, exactly like a music player. */
+    function handlePrev() {
+        if (lastProgress.time > RESTART_THRESHOLD_MS) {
+            if (scrub.active) cancelScrub(false);
+            Player.seekTo(0);
+            updateProgress(0, lastProgress.duration);
+            flashOSD();
+            UI.toast(I18n.t('player.restarted'));
+            return;
+        }
+        if (!playPrev()) UI.toast(I18n.t('player.noPrev'));
+    }
+    function playPrev() {
+        var pi = stepIndex(-1);
+        if (pi < 0) return false;
+        var item = state.playlist[pi];
+        state.playlistIndex = pi;
+        playUri(item.uri, item.title, { subtitles: item.subtitles || [], file: item.file || null, tagSrc: item.tagSrc || null,
+                                        background: state.background });
+        return true;
+    }
+    /* Under the title: which file of the folder or playlist is playing,
+     * "2 / 10" (issue #200).  Nothing for a single file. */
+    function updateOsdCount() {
+        var el = document.getElementById('osd-count');
+        var n = state.playlist.length, i = state.playlistIndex;
+        var show = n > 1 && i >= 0 && i < n;
+        el.textContent = show ? (i + 1) + ' / ' + n : '';
+        el.classList.toggle('hidden', !show);
+    }
+    /* Next to the title: HDR10, HDR10+ or HLG, once the player has read it
+     * out of the file (issue #200).  clear empties it for a file just opened. */
+    function updateOsdHdr(clear) {
+        var el = document.getElementById('osd-hdr'), text = '';
+        if (!clear && typeof HdrSei !== 'undefined') {
+            try { text = HdrSei.badge(Player.describe().hdr); } catch (e) {}
+        }
+        el.textContent = text;
+        el.classList.toggle('hidden', !text);
+    }
+    /* Dim the prev/next OSD buttons when there's nothing on that side.
+     * Prev stays lit once the file is far enough in to restart. */
+    function updateNextPrevButtons() {
+        var prev = document.getElementById('btn-prev');
+        var next = document.getElementById('btn-next');
+        var wraps = Settings.get('repeatMode') === 'all' && state.playlist.length > 1;
+        if (prev) prev.classList.toggle('disabled',
+            !wraps && state.playlistIndex <= 0 && lastProgress.time <= RESTART_THRESHOLD_MS);
+        if (next) next.classList.toggle('disabled',
+            state.playlistIndex < 0 || (!wraps && state.playlistIndex + 1 >= state.playlist.length));
+    }
+
+    /* Leave the player and return to the menu playback was launched from,
+     * rather than always jumping back to the home screen. */
+    function exitPlayer() {
+        stopPlayback();
+        returnToOrigin();
+    }
+
+    /* Stop for good: watched / resume bookkeeping, the decoder released, the
+     * mini-player gone. */
+    function stopPlayback() {
+        // Watched ≥ 90 % counts as seen even if the user stops before the end
+        // (markWatched also drops the resume position); anything short of
+        // that keeps its position so the file can pick up where it left off.
+        if (lastProgress.duration && lastProgress.time / lastProgress.duration >= WatchHistory.WATCHED_FRACTION)
+            WatchHistory.markWatched(state.playingUri);
+        else if (lastProgress.time > 0)   // time===0 → playback never started;
+            WatchHistory.saveResumePos(state.playingUri, lastProgress.time, lastProgress.duration);
+        WatchSync.push(state.playingUri);
+
+        resetScrub();
+        Player.stop();
+        state.background = false;
+        hideMiniPlayer();
+        markNowPlaying();
+        hideError();
+        document.getElementById('osd-top').classList.add('hidden');
+        document.getElementById('osd-bottom').classList.add('hidden');
+        closeTrackMenu();
+    }
+
+    /* ── Music in the background (issue #105) ────────────────────────
+     * BACK on a song that's playing doesn't stop it: the user goes back to
+     * the list it came from and it plays on, with a mini-player in the
+     * corner and auto-play / repeat carrying on through the folder.  The
+     * media keys still work from any screen (see backgroundKeys); OK on
+     * the playing song, or INFO, brings the full player back, and Stop
+     * ends it.  Video always stops on BACK, as before. */
+    function minimizePlayer() {
+        if (scrub.active) commitScrub();
+        state.background = true;
+        closeTrackMenu();
+        clearTimeout(osdHideTimer);
+        document.getElementById('osd-top').classList.add('hidden');
+        document.getElementById('osd-bottom').classList.add('hidden');
+        if (typeof Debug !== 'undefined') Debug.player('playing on in the background: ' + state.playingTitle);
+        returnToOrigin();
+        updateMiniPlayer();
+        markNowPlaying();
+    }
+    function restorePlayer() {
+        if (!state.background) return;
+        if (typeof SMB !== 'undefined' && SMB.detach) SMB.detach();   // its BACK would steer the player
+        if (typeof DLNA !== 'undefined' && DLNA.detach) DLNA.detach();
+        if (typeof WebDAV !== 'undefined' && WebDAV.detach) WebDAV.detach();
+        state.listBack = null;
+        state.background = false;
+        hideMiniPlayer();
+        UI.showView('view-player'); state.view = 'player';
+        flashOSD();
+    }
+    function stopBackground() {
+        stopPlayback();
+        UI.toast(I18n.t('mini.stopped'));
+    }
+    /* A file that won't play in the background: say so and move on, but
+     * give up after a whole list of failures. */
+    function backgroundError(msg) {
+        clearInterval(openWatchdog);
+        if (typeof Debug !== 'undefined') Debug.error('background: ' + msg);
+        UI.toast(I18n.t('mini.skipped', state.playingTitle));
+        state.bgErrors++;
+        if (state.bgErrors < Math.max(1, state.playlist.length) && playNext(true)) return;
+        stopBackground();
+    }
+
+    /* The remote while music plays on behind another screen. */
+    function backgroundKeys(code) {
+        var K = Remote.KEY;
+        switch (code) {
+            case K.PLAY: case K.PAUSE: case K.PLAYPAUSE:
+                Player.togglePause(); updateMiniPlayer(); return true;
+            case K.STOP:    stopBackground(); return true;
+            case K.FF:      Player.seekRel( 30000); return true;
+            case K.REWIND:  Player.seekRel(-30000); return true;
+            case K.CH_UP:   case K.TRACK_NEXT:
+                if (!playNext(false)) UI.toast(I18n.t('player.noNext')); return true;
+            case K.CH_DOWN: case K.TRACK_PREV:
+                handlePrev(); return true;
+            case K.INFO:    restorePlayer(); return true;
+        }
+        return false;
+    }
+
+    function updateMiniPlayer() {
+        var mini = document.getElementById('mini-player');
+        if (!mini) return;
+        var on = state.background && !!state.playingUri;
+        document.body.classList.toggle('mini-on', on);
+        if (!on) { mini.classList.add('hidden'); return; }
+        mini.classList.remove('hidden');
+        document.getElementById('mini-title').textContent = document.getElementById('audio-title').textContent || state.playingTitle;
+        document.getElementById('mini-sub').textContent   = document.getElementById('audio-sub').textContent;
+        var art = document.getElementById('audio-art'), mArt = document.getElementById('mini-art');
+        var hasArt = !art.classList.contains('hidden') && art.getAttribute('src');
+        if (hasArt) mArt.src = art.getAttribute('src'); else mArt.removeAttribute('src');
+        mArt.classList.toggle('hidden', !hasArt);
+        document.getElementById('mini-note').classList.toggle('hidden', !!hasArt);
+        document.getElementById('mini-state').textContent = Player.state() === 'PAUSED' ? '❚❚' : '▶';
+        updateMiniProgress();
+    }
+    function updateMiniProgress() {
+        var f = document.getElementById('mini-fill');
+        if (!f) return;
+        var pct = lastProgress.duration ? Math.min(100, lastProgress.time / lastProgress.duration * 100) : 0;
+        f.style.width = pct.toFixed(1) + '%';
+    }
+    function hideMiniPlayer() {
+        var mini = document.getElementById('mini-player');
+        if (mini) mini.classList.add('hidden');
+        document.body.classList.remove('mini-on');
+    }
+    /* ♪ on the row of whatever plays on in the background. */
+    function markNowPlaying() {
+        var uri = state.background ? state.playingUri : null;
+        var rows = document.querySelectorAll('#browse-list li[data-uri]');
+        for (var i = 0; i < rows.length; i++)
+            rows[i].classList.toggle('now-playing', !!uri && rows[i].dataset.uri === uri);
+    }
+
+    /* Back to the list playback was launched from, rather than always
+     * jumping home. */
+    function returnToOrigin() {
+        if (state.originBack) {
+            if (typeof Debug !== 'undefined') Debug.view('origin (return)');
+            state.view = 'browse';
+            state.originBack({ uri: state.playingUri, title: state.playingTitle });
+        } else if (state.origin === 'browse' && state.originDir) {
+            if (typeof Debug !== 'undefined') Debug.view('browse (return)');
+            UI.showView('view-browse'); state.view = 'browse'; state.browseAtRoot = false;
+            listInto(state.originDir, state.playingUri);
+        } else if (state.origin === 'playlist' && state.playlistView) {
+            if (typeof Debug !== 'undefined') Debug.view('playlist (return)');
+            renderPlaylist(state.playingUri);
+        } else if (state.origin === 'recent' && Settings.get('recentHistory') && getRecent().length) {
+            if (typeof Debug !== 'undefined') Debug.view('recent (return)');
+            openRecent();
+        } else {
+            backToHome();
+        }
+    }
+
+    function backToHome() {
+        if (typeof Debug !== 'undefined') Debug.view('home');
+        resetScrub();
+        // Music playing on in the background keeps playing on the home screen.
+        if (!state.background) Player.stop();
+        state.view = 'home';
+        state.listBack = null;
+        state.playlistView = null;
+        UI.showView('view-home');
+        hideError();
+        document.getElementById('osd-top').classList.add('hidden');
+        document.getElementById('osd-bottom').classList.add('hidden');
+        closeTrackMenu();
+    }
+
+    /* Cleanly quit the app from the home view (issue #57).  Tizen exposes
+     * this on the current-application object; window.close() is a fallback
+     * for the emulator / desktop-preview environment where the tizen
+     * namespace isn't present.  Player is stopped first so AVPlay isn't
+     * left holding a decoder handle if the user quit mid-playback via
+     * exitPlayer → home → BACK. */
+    function exitApp() {
+        if (typeof Debug !== 'undefined') Debug.action('exit-app');
+        try { Player.stop(); } catch (e) {}
+        try {
+            if (typeof tizen !== 'undefined' && tizen.application) {
+                tizen.application.getCurrentApplication().exit();
+                return;
+            }
+        } catch (e) {
+            if (typeof Debug !== 'undefined') Debug.warn('tizen.application.exit failed: ' + (e.message || e));
+        }
+        try { window.close(); } catch (e) {}
+    }
+
+    /* ── OSD show/hide ────────────────────────────────────────────── */
+    /* Subtitles step clear of the controls while those are up (issue
+     * #196).  The bars are hidden from half a dozen places, so this watches
+     * the bottom bar's class instead of trusting every one of them to say
+     * so.  The top of each bar is a fade to nothing; a line may sit in the
+     * faint end of it. */
+    var OSD_FADE = 70;
+    function syncSubtitleLift() {
+        var ov  = document.getElementById('subtitle-overlay');
+        var top = document.getElementById('osd-top');
+        var bot = document.getElementById('osd-bottom');
+        if (!ov || !top || !bot) return;
+        var up = !bot.classList.contains('hidden') && bot.offsetHeight > 0;
+        if (up) {
+            ov.style.setProperty('--osd-top',    Math.max(0, top.offsetHeight - OSD_FADE) + 'px');
+            ov.style.setProperty('--osd-bottom', Math.max(0, bot.offsetHeight - OSD_FADE) + 'px');
+        }
+        ov.classList.toggle('osd-up', up);
+    }
+    function watchOsdForSubtitles() {
+        var bot = document.getElementById('osd-bottom');
+        if (!bot || typeof MutationObserver === 'undefined') return;
+        new MutationObserver(syncSubtitleLift)
+            .observe(bot, { attributes: true, attributeFilter: ['class'] });
+    }
+
+    var osdHideTimer = null;
+    function showOSD(visible) {
+        // Music in the background: no OSD to show, and focusing its buttons
+        // would pull the cursor out of the list the user is in.
+        if (visible && state.view !== 'player') return;
+        var wasHidden = document.getElementById('osd-bottom').classList.contains('hidden');
+        document.getElementById('osd-top').classList.toggle('hidden', !visible);
+        document.getElementById('osd-bottom').classList.toggle('hidden', !visible);
+        if (visible) {
+            UI.refreshFocusables();
+            // Auto-focus the play-pause button when the OSD first appears, so
+            // Up/Down navigation has an anchor and ENTER activates something.
+            if (wasHidden) {
+                var pp = document.getElementById('btn-playpause');
+                if (pp) UI.focusOn(pp);
+            }
+        }
+    }
+    function scheduleOSDHide() {
+        clearTimeout(osdHideTimer);
+        osdHideTimer = setTimeout(function () { showOSD(false); }, 5000);
+    }
+    function flashOSD() { showOSD(true); scheduleOSDHide(); }
+
+    /* ── Fast seeking / scrub mode (issue: percentage-based seeking) ──
+     * Left/Right and RW/FF no longer fire a real seek per press.  They move
+     * a preview position along the progress bar, and the seek is committed
+     * only after the keys go quiet for a moment (or instantly on OK).  Held
+     * or rapid presses accelerate from the familiar 10 s step up to
+     * duration-relative jumps (1–2 % of the file), so crossing a 3-hour
+     * movie takes seconds while a couple of taps still nudge by 10 s.
+     * BACK cancels a scrub without seeking.  Files with no known duration
+     * (live streams) keep the old immediate fixed-step seek. */
+    var scrub = { active: false, waiting: false, pos: 0, dir: 0, steps: 0, timer: null, commitAt: 0 };
+    var SCRUB_COMMIT_MS = 600;   // quiet time before the preview position is seeked
+    // AVPlay's seekTo is asynchronous: getCurrentTime() keeps reporting the
+    // PRE-seek playhead until the pipeline flushes — seconds, on SMB/network
+    // streams.  So after committing we keep painting the preview position
+    // (scrub.waiting) until a progress sample lands near the target, with a
+    // hard timeout in case the seek silently fails.
+    var SCRUB_SETTLE_TOL_MS = 4000;
+    var SCRUB_SETTLE_MAX_MS = 10000;
+
+    function scrubStepSize(n, durMs, baseMs) {
+        // n = consecutive steps in one direction within this scrub session.
+        // A session ends after SCRUB_COMMIT_MS of silence, so slow discrete
+        // presses never accelerate — only holds / rapid taps do.
+        var ms;
+        if      (n <= 3)  ms = 10000;
+        else if (n <= 8)  ms = 30000;
+        else if (n <= 15) ms = Math.max(60000,  durMs * 0.01);
+        else              ms = Math.max(120000, durMs * 0.02);
+        return Math.max(baseMs, ms);
+    }
+
+    function scrubStep(dir, baseMs) {
+        var dur = Player.duration() || lastProgress.duration;
+        if (!dur || dur <= 0) {              // duration unknown → seek directly
+            Player.seekRel(dir * baseMs);
+            flashOSD();
+            return;
+        }
+        if (!scrub.active) {
+            scrub.active = true;
+            // If a committed seek is still in flight, currentTime() is stale
+            // (pre-seek) — continue from the target we already committed to.
+            if (!scrub.waiting)
+                scrub.pos = Player.currentTime() || lastProgress.time;
+            scrub.dir    = 0;
+            scrub.steps  = 0;
+        }
+        if (dir !== scrub.dir) { scrub.dir = dir; scrub.steps = 0; }
+        scrub.steps++;
+        scrub.pos = Math.max(0, Math.min(dur - 1000,
+                        scrub.pos + dir * scrubStepSize(scrub.steps, dur, baseMs)));
+        updateProgress(scrub.pos, dur);
+        updateScrubUI(true, scrub.pos);
+        // Pin the OSD while scrubbing; the hide timer restarts on commit.
+        showOSD(true);
+        clearTimeout(osdHideTimer);
+        clearTimeout(scrub.timer);
+        scrub.timer = setTimeout(commitScrub, SCRUB_COMMIT_MS);
+    }
+
+    function commitScrub() {
+        if (!scrub.active) return;
+        clearTimeout(scrub.timer);
+        scrub.active = false;
+        scrub.steps  = 0;
+        scrubSeekTo(scrub.pos);
+        updateScrubUI(false);
+        flashOSD();
+    }
+
+    /* Seek and keep painting `ms` on the bar until the seek completes.
+     * Shared by scrub commits and 0-9 jumps.  Completion comes from
+     * Player.seekTo's callback — AVPlay lands on a keyframe, possibly tens
+     * of seconds from the target, so distance-to-target can't detect it
+     * (SCRUB_SETTLE_* in onprogress remain as backstops in case a firmware
+     * never fires the callback).  The seq token keeps a late callback from
+     * an overridden seek from unfreezing a newer one still in flight. */
+    function scrubSeekTo(ms) {
+        scrub.pos      = ms;
+        scrub.waiting  = true;
+        scrub.commitAt = Date.now();
+        scrub.seq      = (scrub.seq || 0) + 1;
+        var seq = scrub.seq;
+        Player.seekTo(ms, function () {
+            if (seq !== scrub.seq || !scrub.waiting) return;
+            scrub.waiting = false;
+            if (!scrub.active)
+                updateProgress(Player.currentTime(), Player.duration() || lastProgress.duration);
+        });
+        updateProgress(ms, Player.duration() || lastProgress.duration);
+    }
+
+    function cancelScrub(restoreBar) {
+        clearTimeout(scrub.timer);
+        scrub.active = false;
+        scrub.steps  = 0;
+        updateScrubUI(false);
+        if (restoreBar) {
+            // A still-settling earlier commit means the bar should show its
+            // target, not the stale pre-seek playhead.
+            if (scrub.waiting) updateProgress(scrub.pos, Player.duration() || lastProgress.duration);
+            else               updateProgress(lastProgress.time, lastProgress.duration);
+            flashOSD();
+        }
+    }
+
+    /* Full reset — leaving the player or starting a new file.  Unlike
+     * cancelScrub this also drops the settle-wait, which would otherwise
+     * suppress the next file's progress updates. */
+    function resetScrub() {
+        cancelScrub(false);
+        scrub.waiting  = false;
+        scrub.commitAt = 0;
+    }
+
+    function updateScrubUI(on, posMs) {
+        document.getElementById('progress-fill').classList.toggle('scrubbing', !!on);
+        var delta = document.getElementById('time-scrub-delta');
+        if (!delta) return;
+        if (!on) { delta.classList.add('hidden'); return; }
+        var d = posMs - lastProgress.time;
+        delta.textContent = (d < 0 ? '−' : '+') + fmtTime(Math.abs(d));
+        delta.classList.remove('hidden');
+    }
+
+    function installMediaSessionHandlers() {
+        if (!('mediaSession' in navigator)) return;
+        function ifPlaying(fn) {
+            return function () { if (state.view === 'player') { fn(); flashOSD(); } };
+        }
+        var pairs = [
+            ['play',          ifPlaying(function () { Player.play(); })],
+            ['pause',         ifPlaying(function () { Player.pause(); })],
+            ['stop',          ifPlaying(function () { exitPlayer(); })],
+            ['seekbackward',  ifPlaying(function () { Player.seekRel(-30000); })],
+            ['seekforward',   ifPlaying(function () { Player.seekRel( 30000); })],
+            ['previoustrack', ifPlaying(function () { handlePrev(); })],
+            ['nexttrack',     ifPlaying(function () { playNext(false); })]
+        ];
+        for (var i = 0; i < pairs.length; i++) {
+            try { navigator.mediaSession.setActionHandler(pairs[i][0], pairs[i][1]); } catch (e) {}
+        }
+    }
+
+    function showSpinner(msg) {
+        var sp = document.getElementById('spinner');
+        sp.querySelector('.spinner-text').textContent = msg || I18n.t('common.loading');
+        sp.classList.remove('hidden');
+    }
+    function hideSpinner() { document.getElementById('spinner').classList.add('hidden'); }
+
+    /* kind 'codec': the message is our own (and so translated), and the
+     * codec hint below can't be matched out of its text.
+     * kind 'gone': the file isn't there; no hint about what is in it. */
+    function showError(msg, kind) {
+        if (state.background) { backgroundError(msg); return; }
+        // Hide all sibling overlays so the error stays the only focusable thing
+        document.getElementById('osd-top').classList.add('hidden');
+        document.getElementById('osd-bottom').classList.add('hidden');
+        document.getElementById('track-menu').classList.add('hidden');
+        hideSpinner();
+        clearInterval(openWatchdog);
+
+        // Hint for opaque codec-not-supported errors
+        var hint = '';
+        var uri = state.playingUri || '';
+        // AVPlay-failed-on-MKV is signalled with the "MKV_CODEC:" prefix from
+        // player.js.  The old "MKV not supported" HTML5 message is kept in the
+        // match for safety, but AVPlay DOES support the MKV container on these
+        // TVs — a failure is a codec inside it, most often DTS/TrueHD audio.
+        var isMkv = /^MKV_CODEC:/.test(msg) || /\.mkv($|\?)/i.test(uri) || /MKV not supported/i.test(msg);
+        // Legacy containers that AVPlay opens but rejects fast on codec grounds
+        // — DivX/Xvid AVI, WMV (VC-1/WMV9), FLV, old MPEG.  We see this as a
+        // sub-second "Unknown error" from AVPlay after a clean network/SMB
+        // transport.  No path forward in-app: TV's hardware decoder doesn't
+        // know these codecs.
+        var isLegacyContainer = /\.(avi|wmv|flv|rm|rmvb|mpe?g|vob|divx|asf)($|\?)/i.test(uri);
+
+        if (kind === 'gone') {
+            hint = '';
+        } else if (isLegacyContainer) {
+            var ext = (uri.match(/\.([a-z0-9]+)(?:[?#]|$)/i) || [,''])[1].toLowerCase();
+            msg = I18n.t('err.legacyTitle', ext.toUpperCase());
+            hint = I18n.t('err.legacyHint', ext.toUpperCase(), RELEASES_URL,
+                          'ffmpeg -i input.' + ext + ' -c:v libx264 -preset fast -c:a aac -b:a 192k output.mp4');
+        } else if (isMkv) {
+            msg = I18n.t('err.mkvTitle');
+            hint = I18n.t('err.mkvHint', RELEASES_URL, 'ffmpeg -i input.mkv -c:v copy -c:a ac3 -b:a 640k output.mkv');
+        } else if (kind === 'codec' || /unknown error|not supported|invalid|stuck loading|unsupported source/i.test(msg)) {
+            hint = I18n.t('err.codecHint', 'ffmpeg -i input.ext -c copy output.mp4');
+        } else if (/connection|network|timeout/i.test(msg)) {
+            hint = I18n.t('err.networkHint');
+        }
+
+        document.getElementById('error-title').textContent = msg;
+        document.getElementById('error-hint').textContent  = hint;
+        document.getElementById('error-overlay').classList.remove('hidden');
+
+        UI.refreshFocusables();
+        var btn = document.querySelector('#error-overlay .btn');
+        if (btn) UI.focusOn(btn);
+    }
+    function hideError() {
+        document.getElementById('error-overlay').classList.add('hidden');
+    }
+
+    function updatePlayPauseButton(state) {
+        var btn = document.getElementById('btn-playpause');
+        if (state === 'playing') btn.textContent = '⏸';
+        else                     btn.textContent = '▶';
+    }
+
+    function updateProgress(timeMs, durMs) {
+        document.getElementById('time-current').textContent  = fmtTime(timeMs);
+        document.getElementById('time-duration').textContent = fmtTime(durMs);
+        var pct = (durMs && durMs > 0) ? Math.min(100, (timeMs / durMs) * 100) : 0;
+        document.getElementById('progress-fill').style.width = pct.toFixed(1) + '%';
+    }
+
+    /* Format a duration for the browser's length column: "23m", "1h47m". */
+    function fmtLength(ms) {
+        var m = Math.round(ms / 60000), h = Math.floor(m / 60);
+        return (h ? h + 'h' : '') + (m % 60) + 'm';
+    }
+
+    /* Return the row's icon: a check if the file is watched, otherwise the
+     * icon for kind ('recent' gives the Recently Played star). */
+    /* The bar under the name of a partly watched file; seen is what
+     * WatchHistory.snapshot().state() returned, or null. */
+    function progressBar(seen) {
+        if (!seen || seen.progress === null) return '';
+        return '<span class="progress"><i style="width:' + Math.round(seen.progress * 100) + '%"></i></span>';
+    }
+
+    function watchedIcon(watched, kind) {
+        if (watched) return '<span class="icon" title="' + escapeHtml(I18n.t('browse.watched')) + '">✓</span>';
+        return '<span class="icon">' + (kind === 'recent' ? '★' : FileTypes.icon(kind)) + '</span>';
+    }
+
+    function fmtTime(ms) {
+        if (typeof ms !== 'number' || isNaN(ms) || ms < 0) return '00:00';
+        var s = Math.floor(ms / 1000);
+        var h = Math.floor(s / 3600); s -= h * 3600;
+        var m = Math.floor(s / 60);   s -= m * 60;
+        var p = function (n) { return n < 10 ? '0' + n : '' + n; };
+        return (h ? p(h) + ':' : '') + p(m) + ':' + p(s);
+    }
+
+    /* ── Settings view ────────────────────────────────────────────── */
+    function openSettings() {
+        UI.showView('view-settings'); state.view = 'settings';
+        refreshSettingsValues();
+        renderPairingBlock();
+        renderTvInfo();
+    }
+    function refreshSettingsValues() {
+        document.getElementById('setting-ui-lang-value').textContent       = uiLanguageName(Settings.get('uiLanguage'));
+        document.getElementById('setting-start-screen-value').textContent  = StartScreen.nameFor(Settings.get('startScreen'));
+        document.getElementById('setting-audio-lang-value').textContent    = LanguageList.nameFor(Settings.get('audioLang'));
+        document.getElementById('setting-subtitle-lang-value').textContent = LanguageList.nameFor(Settings.get('subtitleLang'));
+        document.getElementById('setting-repeat-mode-value').textContent   = repeatName(Settings.get('repeatMode'));
+        document.getElementById('setting-auto-play-value').textContent     = I18n.t(Settings.get('autoPlay') ? 'common.on' : 'common.off');
+        document.getElementById('setting-resume-mode-value').textContent   = resumeModeName(Settings.get('resumeMode'));
+        document.getElementById('setting-shared-history-value').textContent = I18n.t(Settings.get('sharedHistory') ? 'common.on' : 'common.off');
+        document.getElementById('setting-recent-value').textContent        = I18n.t(Settings.get('recentHistory') ? 'common.on' : 'common.off');
+        document.getElementById('setting-shuffle-value').textContent       = I18n.t(Settings.get('shuffle') ? 'common.on' : 'common.off');
+        document.getElementById('setting-aspect-mode-value').textContent   = AspectRatio.nameFor(Settings.get('aspectMode'));
+        document.getElementById('setting-browse-filter-value').textContent = browseFilterName(Settings.get('browseFilter'));
+        document.getElementById('setting-show-hidden-value').textContent   = I18n.t(Settings.get('showHidden') ? 'common.on' : 'common.off');
+        document.getElementById('setting-folder-play-value').textContent   = I18n.t(Settings.get('folderPlayRows') ? 'common.on' : 'common.off');
+        document.getElementById('setting-show-meta-value').textContent     = I18n.t(Settings.get('showMeta') ? 'common.on' : 'common.off');
+        document.getElementById('setting-list-scroll-value').textContent   = listScrollName(Settings.get('listScroll'));
+        document.getElementById('setting-network-value').textContent       = networkLevelName(NetworkAccess.level());
+        document.getElementById('setting-show-support-value').textContent  = I18n.t(Settings.get('showSupport') ? 'common.on' : 'common.off');
+        document.getElementById('support-block').classList.toggle('hidden', !Settings.get('showSupport'));
+        document.getElementById('setting-slideshow-interval-value').textContent = slideshowName(Settings.get('slideshowSeconds'));
+        document.getElementById('setting-subtitle-size-value').textContent     = SubtitleStyle.nameForSize(Settings.get('subtitleSize'));
+        document.getElementById('setting-subtitle-font-value').textContent     = SubtitleStyle.nameForFont(Settings.get('subtitleFont'));
+        document.getElementById('setting-subtitle-color-value').textContent    = SubtitleStyle.nameForColor(Settings.get('subtitleColor'));
+        document.getElementById('setting-subtitle-weight-value').textContent   = SubtitleStyle.nameForWeight(Settings.get('subtitleWeight'));
+        document.getElementById('setting-subtitle-position-value').textContent = SubtitleStyle.nameForPosition(Settings.get('subtitlePosition'));
+        document.getElementById('setting-subtitle-bg-value').textContent       = SubtitleStyle.nameForBg(Settings.get('subtitleBg'));
+        // Mirror repeat + aspect state to the OSD buttons if visible
+        updateRepeatButton();
+        updateAspectButton();
+    }
+    function renderTvInfo() {
+        var box  = document.getElementById('tvinfo');
+        var pInfo = TvInfo.getProductInfo();
+        var codecs = TvInfo.getCodecs();
+        var ua = TvInfo.getUA();
+
+        // Kick off the async build query; we render placeholder rows first.
+        TvInfo.getBuild(function (b) {
+            var rows = [];
+            function row(k, v) { rows.push('<div class="row"><div class="k">' + escapeHtml(k) + '</div><div class="v">' + escapeHtml(v || '—') + '</div></div>'); }
+            row(I18n.t('tv.appVersion'),   TvInfo.getAppVersion() || '—');
+            row(I18n.t('tv.model'),        pInfo.realModel || b.model || '—');
+            row(I18n.t('tv.marketingName'), pInfo.tvName    || b.buildDescription || '—');
+            row(I18n.t('tv.firmware'),     pInfo.firmwareVersion || b.buildVersion || '—');
+            row(I18n.t('tv.buildRelease'), b.buildReleaseDate || '—');
+            row(I18n.t('tv.manufacturer'), b.manufacturer || '—');
+            row('User-Agent',              ua);
+            function codec(name, cls, label) {
+                return '<div class="codec"><span class="name">' + escapeHtml(name) + '</span>' +
+                       '<span class="status ' + cls + '">' + escapeHtml(label) + '</span></div>';
+            }
+
+            var codecHtml = '<h3>' + escapeHtml(I18n.t('tv.html5Codecs')) + '</h3><div class="codecs">';
+            Object.keys(codecs).forEach(function (name) {
+                var status = codecs[name];
+                var cls = status === 'probably' ? 'ok' : status === 'maybe' ? 'maybe' : 'no';
+                var label = status === 'probably' ? '✓ ' + I18n.t('tv.supported') :
+                            status === 'maybe'    ? '? ' + I18n.t('tv.possibly') :
+                                                    '✗ ' + I18n.t('tv.notSupported');
+                codecHtml += codec(name, cls, label);
+            });
+            codecHtml += '</div>';
+
+            codecHtml += '<h3>' + escapeHtml(I18n.t('tv.streaming')) + '</h3><div class="codecs">';
+            codecHtml += codec('HLS / DASH', 'ok', '✓ ' + I18n.t('tv.supported'));
+            codecHtml += codec('RTSP / RTMP', 'ok', '✓ ' + I18n.t('tv.supported'));
+            codecHtml += codec(I18n.t('tv.usbFiles'), 'ok', '✓ ' + I18n.t('tv.viaHtml5'));
+            codecHtml += codec(I18n.t('tv.mkv'), 'ok', '✓ ' + I18n.t('tv.viaAvplay'));
+            codecHtml += codec(I18n.t('tv.dtsAudio'), 'no', '✗ ' + I18n.t('tv.cantDecode'));
+            codecHtml += '</div>';
+
+            box.innerHTML = rows.join('') + codecHtml;
+        });
+    }
+
+    /* ── Picker (generic option list, used for settings choices) ──── */
+    var pickerSetting = null;        // which setting we're editing
+    /* The element that had the cursor when the picker opened, to put it
+     * back on close.  Without this the cursor stayed on the picker's hidden
+     * row: a hidden element has a zero rect at the top-left corner, so the
+     * next Up or Down in Settings jumped to whatever lay nearest that
+     * corner rather than the row below the one just changed (issue #149). */
+    var pickerReturnTo = null;
+    function openPicker(title, options, currentValue, onPick) {
+        var had = document.querySelector('.focused');
+        if (had && !had.closest('#picker')) pickerReturnTo = had;
+        document.getElementById('picker-title').textContent = title;
+        var ul = document.getElementById('picker-options');
+        ul.innerHTML = '';
+        options.forEach(function (opt) {
+            var li = document.createElement('li');
+            li.tabIndex = 0;
+            li.textContent = opt.name;
+            if (opt.code === currentValue) li.classList.add('active');
+            li.addEventListener('click', function () {
+                onPick(opt.code);
+                closePicker();
+            });
+            ul.appendChild(li);
+        });
+        document.getElementById('picker').classList.remove('hidden');
+        UI.refreshFocusables();
+        var first = document.querySelector('#picker .active') ||
+                    document.querySelector('#picker li, #picker button');
+        if (first) UI.focusOn(first);
+    }
+    function closePicker() {
+        document.getElementById('picker').classList.add('hidden');
+        pickerSetting = null;
+        UI.refreshFocusables();
+        var back = pickerReturnTo; pickerReturnTo = null;
+        // Still on screen — the OSD may have faded, or the view changed.
+        if (back && back.offsetParent !== null) UI.focusOn(back);
+    }
+    function openLangPicker(settingKey, title, options) {
+        pickerSetting = settingKey;
+        var cur = Settings.get(settingKey);
+        openPicker(title, options, cur, function (val) {
+            Settings.set(settingKey, val);
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', title, LanguageList.nameFor(val)));
+        });
+    }
+    /* The app's own language.  Every language is listed by its own name, so
+     * someone stuck in a language they can't read still finds theirs. */
+    function uiLanguageName(code) {
+        return code ? I18n.languageName(I18n.match(code))
+                    : I18n.t('uiLang.followTv', I18n.languageName(I18n.tvLanguage()));
+    }
+    function openUiLangPicker() {
+        pickerSetting = 'uiLanguage';
+        var opts = [{ code: '', name: uiLanguageName('') }].concat(I18n.languages());
+        openPicker(I18n.t('settings.uiLang'), opts, Settings.get('uiLanguage'), function (val) {
+            if (val === Settings.get('uiLanguage')) return;
+            I18n.setLanguage(val);
+        });
+    }
+    function openRepeatPicker() {
+        pickerSetting = 'repeatMode';
+        var cur = Settings.get('repeatMode');
+        openPicker(I18n.t('settings.repeatMode'), [
+            { code: 'off', name: I18n.t('common.off') },
+            { code: 'one', name: I18n.t('repeat.current') },
+            { code: 'all', name: I18n.t('repeat.allOption') }
+        ], cur, function (val) {
+            Settings.set('repeatMode', val);
+            refreshSettingsValues();
+            updateNextPrevButtons();
+            UI.toast(I18n.t('toast.repeat', repeatName(val)));
+        });
+    }
+    /* Subtitle-appearance pickers — share the generic option list, then
+     * re-apply the live style so changes show immediately on the overlay. */
+    function openSubtitlePicker(settingKey, title, options) {
+        pickerSetting = settingKey;
+        var cur = Settings.get(settingKey);
+        openPicker(title, options, cur, function (val) {
+            Settings.set(settingKey, val);
+            SubtitleStyle.apply();
+            refreshSettingsValues();
+            refreshStyleRows();
+            UI.toast(I18n.t('toast.updated', title));
+        });
+    }
+    /* Start screen (issue #149): Home, or one of its tiles opened at launch. */
+    function openStartScreenPicker() {
+        pickerSetting = 'startScreen';
+        openPicker(I18n.t('settings.startScreen'), StartScreen.forList(), Settings.get('startScreen'), function (val) {
+            Settings.set('startScreen', val);
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.startScreen'), StartScreen.nameFor(val)));
+        });
+    }
+    /* Playback-speed picker (issue #28 part 3).  Six rates from 0.5× to 2×,
+     * applied via Player.setSpeed() which targets AVPlay's setSpeed on the
+     * TV and HTMLVideoElement.playbackRate as the fallback.  Speed is
+     * deliberately session-only — every Player.open() resets to 1× so a
+     * binge-watch session doesn't accidentally play episode 2 at 1.5×
+     * because episode 1 was. */
+    function openSpeedPicker() {
+        var cur = String(Player.getSpeed ? Player.getSpeed() : 1);
+        /* On the AVPlay backend, non-1× rates silence audio (Samsung
+         * hardware-decoder limitation — issue #49).  Note that inline in
+         * the option labels so the user isn't blindsided by a mute the
+         * moment they pick 1.5×. */
+        var avplay = Player.getBackend && Player.getBackend() === 'avplay';
+        var muteNote = avplay ? '  ' + I18n.t('speed.mutedNote') : '';
+        openPicker(I18n.t('player.speed'), [
+            { code: '0.5',  name: '0.5×' + muteNote },
+            { code: '0.75', name: '0.75×' + muteNote },
+            { code: '1',    name: I18n.t('speed.normalOption') },
+            { code: '1.25', name: '1.25×' + muteNote },
+            { code: '1.5',  name: '1.5×' + muteNote },
+            { code: '2',    name: '2×' + muteNote }
+        ], cur, function (val) {
+            if (!Player.setSpeed(parseFloat(val))) {
+                UI.toast(I18n.t('speed.unsupported'));
+                return;
+            }
+            updateSpeedButton();
+            var msg = I18n.t('toast.speed', val === '1' ? I18n.t('speed.normal') : val + '×');
+            if (Player.isSpeedMuted && Player.isSpeedMuted())
+                msg += ' — ' + I18n.t('speed.mutedToast');
+            UI.toast(msg);
+        });
+    }
+    function updateSpeedButton() {
+        var btn = document.getElementById('btn-speed');
+        if (!btn) return;
+        var s = Player.getSpeed ? Player.getSpeed() : 1;
+        // Compact label: "1×" / "1.5×" — no trailing zeros so "1.5×" not "1.50×".
+        var label = (s === Math.floor(s) ? s : (Math.round(s * 100) / 100)) + '×';
+        // 🔇 postfix when audio is silenced by the speed change so the OSD
+        // makes the trade-off visible at a glance (issue #49).
+        if (Player.isSpeedMuted && Player.isSpeedMuted()) label += ' 🔇';
+        btn.textContent = label;
+    }
+    /* Video aspect (user request: "remove the black bars").  Unlike playback
+     * speed this IS persisted — someone who wants a filled screen wants it
+     * for every file, not just the one that's open.  Applying it mid-playback
+     * is safe on both backends, so the OSD button and the settings row share
+     * this one picker. */
+    function openAspectPicker() {
+        var cur = Settings.get('aspectMode');
+        openPicker(I18n.t('settings.aspect'), AspectRatio.forList(), cur, function (val) {
+            Settings.set('aspectMode', val);
+            Player.applyAspect();
+            updateAspectButton();
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.aspect', AspectRatio.nameFor(val)) + aspectToastNote());
+        });
+    }
+
+    /* Fit / Fill / Wide all come out identical on a file whose frame already
+     * matches the panel — the usual case, since most rips are 16:9 on a 16:9
+     * TV — and any black bars on such a file are inside the picture, where
+     * nothing AVPlay can do will reach them (settings.js says why).  Telling
+     * the user that beats letting them cycle every mode looking for the one
+     * that isn't broken. */
+    function aspectToastNote() {
+        if (typeof Player.describeAspect !== 'function') return '';
+        var d;
+        try { d = Player.describeAspect(); } catch (e) { return ''; }
+        if (!d || !d.noop) return '';
+        return ' — ' + I18n.t('aspect.noop');
+    }
+    function updateAspectButton() {
+        var btn = document.getElementById('btn-aspect');
+        if (!btn) return;
+        var mode = Settings.get('aspectMode');
+        btn.textContent = AspectRatio.shortFor(mode);
+        // Highlight whenever the picture is NOT in the default fit mode, so
+        // a cropped/stretched picture is never a mystery.
+        btn.classList.toggle('aspect-on', AspectRatio.isKnown(mode) && mode !== 'fit');
+    }
+    function browseFilterName(code) {
+        return I18n.t(code === 'media' ? 'browseFilter.media' : 'browseFilter.all');
+    }
+    function openBrowseFilterPicker() {
+        pickerSetting = 'browseFilter';
+        openPicker(I18n.t('settings.browseFilter'), [
+            { code: 'all',   name: I18n.t('browseFilter.all') },
+            { code: 'media', name: I18n.t('browseFilter.media') }
+        ], Settings.get('browseFilter'), function (val) {
+            Settings.set('browseFilter', val);
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.browseFilter'), browseFilterName(val)));
+        });
+    }
+    /* Dot-named files and folders in the USB, SMB and WebDAV lists (issue #147). */
+    function openShowHiddenPicker() {
+        pickerSetting = 'showHidden';
+        var cur = Settings.get('showHidden') ? 'on' : 'off';
+        openPicker(I18n.t('settings.showHidden'), [
+            { code: 'off', name: I18n.t('hidden.offOption') },
+            { code: 'on',  name: I18n.t('hidden.onOption') }
+        ], cur, function (val) {
+            Settings.set('showHidden', val === 'on');
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.showHidden'), I18n.t(val === 'on' ? 'common.on' : 'common.off')));
+        });
+    }
+    /* The Play all / Shuffle all rows on top of a folder (issue #174). */
+    function openFolderPlayPicker() {
+        pickerSetting = 'folderPlayRows';
+        var cur = Settings.get('folderPlayRows') ? 'on' : 'off';
+        openPicker(I18n.t('settings.folderPlayRows'), [
+            { code: 'on',  name: I18n.t('common.on') },
+            { code: 'off', name: I18n.t('common.off') }
+        ], cur, function (val) {
+            Settings.set('folderPlayRows', val === 'on');
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.folderPlayRows'), I18n.t(val === 'on' ? 'common.on' : 'common.off')));
+        });
+    }
+    /* Pictures and details from the files next to a video (issue #203). */
+    function openShowMetaPicker() {
+        pickerSetting = 'showMeta';
+        var cur = Settings.get('showMeta') ? 'on' : 'off';
+        openPicker(I18n.t('settings.showMeta'), [
+            { code: 'off', name: I18n.t('meta.offOption') },
+            { code: 'on',  name: I18n.t('meta.onOption') }
+        ], cur, function (val) {
+            Settings.set('showMeta', val === 'on');
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.showMeta'), I18n.t(val === 'on' ? 'common.on' : 'common.off')));
+        });
+    }
+    /* Where the cursor sits while a long list scrolls (issue #200). */
+    function listScrollName(code) {
+        return I18n.t(code === 'edge' ? 'listScroll.edge' : 'listScroll.middle');
+    }
+    function openListScrollPicker() {
+        pickerSetting = 'listScroll';
+        openPicker(I18n.t('settings.listScroll'), [
+            { code: 'middle', name: I18n.t('listScroll.middle') },
+            { code: 'edge',   name: I18n.t('listScroll.edge') }
+        ], Settings.get('listScroll'), function (val) {
+            Settings.set('listScroll', val);
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.listScroll'), listScrollName(val)));
+        });
+    }
+    /* The Ko-fi block at the top of Settings; someone who already donated
+     * can switch it off. */
+    function openShowSupportPicker() {
+        pickerSetting = 'showSupport';
+        var cur = Settings.get('showSupport') ? 'on' : 'off';
+        openPicker(I18n.t('settings.showSupport'), [
+            { code: 'off', name: I18n.t('common.off') },
+            { code: 'on',  name: I18n.t('common.on') }
+        ], cur, function (val) {
+            Settings.set('showSupport', val === 'on');
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.showSupport'), I18n.t(val === 'on' ? 'common.on' : 'common.off')));
+        });
+    }
+    /* How long each picture stays in a slideshow (issue #126). */
+    var SLIDESHOW_SECONDS = [3, 5, 10, 15, 30, 60];
+    function slideshowName(sec) { return I18n.t('slideshow.seconds', sec); }
+    function openSlideshowPicker() {
+        pickerSetting = 'slideshowSeconds';
+        openPicker(I18n.t('settings.slideshow'), SLIDESHOW_SECONDS.map(function (s) {
+            return { code: s, name: slideshowName(s) };
+        }), Settings.get('slideshowSeconds'), function (val) {
+            Settings.set('slideshowSeconds', val);
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.slideshow'), slideshowName(val)));
+        });
+    }
+    function openAutoPlayPicker() {
+        pickerSetting = 'autoPlay';
+        var cur = Settings.get('autoPlay') ? 'on' : 'off';
+        openPicker(I18n.t('settings.autoPlay'), [
+            { code: 'off', name: I18n.t('common.off') },
+            { code: 'on',  name: I18n.t('autoPlay.on') }
+        ], cur, function (val) {
+            Settings.set('autoPlay', val === 'on');
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.autoPlay', I18n.t(val === 'on' ? 'common.on' : 'common.off')));
+        });
+    }
+    var RESUME_MODES = [
+        { code: 'ask',    name: I18n.t('resume.askOption') },
+        { code: 'always', name: I18n.t('resume.alwaysOption') },
+        { code: 'never',  name: I18n.t('resume.neverOption') }
+    ];
+    function resumeModeName(code) {
+        return I18n.t(code === 'always' ? 'resume.always' : code === 'never' ? 'resume.never' : 'resume.ask');
+    }
+    function openResumeModePicker() {
+        pickerSetting = 'resumeMode';
+        openPicker(I18n.t('settings.resume'), RESUME_MODES, Settings.get('resumeMode'), function (val) {
+            Settings.set('resumeMode', val);
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.resume', resumeModeName(val)));
+        });
+    }
+    /* Watched marks and resume positions kept on the SMB share too, for
+     * other TVs (js/watch-sync.js, issue #217). */
+    function openSharedHistoryPicker() {
+        pickerSetting = 'sharedHistory';
+        openPicker(I18n.t('settings.sharedHistory'), [
+            { code: 'off', name: I18n.t('sharedHistory.offOption') },
+            { code: 'on',  name: I18n.t('sharedHistory.onOption') }
+        ], Settings.get('sharedHistory') ? 'on' : 'off', function (val) {
+            Settings.set('sharedHistory', val === 'on');
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.sharedHistory'), I18n.t(val === 'on' ? 'common.on' : 'common.off')));
+        });
+    }
+    /* ── Recently Played on/off + clear (issue #142) ───────────────── */
+    function openRecentPicker() {
+        pickerSetting = 'recentHistory';
+        var cur = Settings.get('recentHistory') ? 'on' : 'off';
+        openPicker(I18n.t('home.recent'), [
+            { code: 'on',  name: I18n.t('recent.onOption') },
+            { code: 'off', name: I18n.t('recent.offOption') }
+        ], cur, function (val) {
+            Settings.set('recentHistory', val === 'on');
+            applyHomeTiles();
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('home.recent'), I18n.t(val === 'on' ? 'common.on' : 'common.off')));
+        });
+    }
+    /* ── Network access (js/network-access.js) ───────────────────── */
+    var NET_LEVELS = [
+        { code: 'all',  nameKey: 'net.all',  optionKey: 'net.allOption' },
+        { code: 'own',  nameKey: 'net.own',  optionKey: 'net.ownOption' },
+        { code: 'none', nameKey: 'net.none', optionKey: 'net.noneOption' }
+    ];
+    function networkLevelName(lvl) {
+        for (var i = 0; i < NET_LEVELS.length; i++) if (NET_LEVELS[i].code === lvl) return I18n.t(NET_LEVELS[i].nameKey);
+        return lvl;
+    }
+    function openNetworkPicker() {
+        pickerSetting = 'networkAccess';
+        openPicker(I18n.t('settings.network'), NET_LEVELS.map(function (l) {
+            return { code: l.code, name: I18n.t(l.optionKey) };
+        }), NetworkAccess.level(), function (val) {
+            Settings.set('networkAccess', val);
+            applyHomeTiles();
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.network'), networkLevelName(val)));
+        });
+    }
+    /* Show the dialog for a blocked action: keep the current level, or raise
+     * it to the level the action needs and retry. */
+    NetworkAccess.setPrompt(function (what, needed, retry) {
+        openPicker(I18n.t('net.needs', what), [
+            { code: 'keep',  name: I18n.t('net.keep') },
+            { code: 'allow', name: I18n.t(needed === 'all' ? 'net.allowAll' : 'net.allowOwn') }
+        ], 'keep', function (val) {
+            if (val !== 'allow') return;
+            Settings.set('networkAccess', needed);
+            applyHomeTiles();
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.setTo', I18n.t('settings.network'), networkLevelName(needed)));
+            if (retry) retry();
+        });
+    });
+    function confirmRecentClear() {
+        if (!getRecent().length) { UI.toast(I18n.t('recent.none')); return; }
+        openPicker(I18n.t('recent.clearConfirm'), [
+            { code: 'clear', name: I18n.t('recent.clear') },
+            { code: 'keep',  name: I18n.t('common.cancel') }
+        ], 'keep', function (code) {
+            if (code !== 'clear') return;
+            clearRecent();
+            UI.toast(I18n.t('recent.cleared'));
+        });
+    }
+
+    /* ── Repeat toggle from the OSD ───────────────────────────────── */
+    /* Off → all → one → off, like a music player's repeat button. */
+    function toggleRepeat() {
+        var cur = Settings.get('repeatMode');
+        var next = cur === 'off' ? 'all' : cur === 'all' ? 'one' : 'off';
+        Settings.set('repeatMode', next);
+        updateRepeatButton();
+        updateNextPrevButtons();
+        UI.toast(I18n.t('toast.repeat', repeatName(next)));
+    }
+    function repeatName(code) {
+        return I18n.t(code === 'one' ? 'repeat.one' : code === 'all' ? 'repeat.all' : 'common.off');
+    }
+    function updateRepeatButton() {
+        var btn = document.getElementById('btn-repeat');
+        if (!btn) return;
+        var mode = Settings.get('repeatMode');
+        btn.classList.toggle('repeat-on', mode === 'one' || mode === 'all');
+        btn.classList.toggle('repeat-one', mode === 'one');
+    }
+
+    /* ── Shuffle (issue #43) ──────────────────────────────────────────
+     * Randomize playlist order for folder + recent playback.  Toggling
+     * during playback re-shuffles the live playlist in place, keeping the
+     * currently-playing item at index 0 so the current file isn't yanked
+     * mid-play; turning it back off would ideally restore the alphabetical
+     * order, but the app doesn't retain the pre-shuffle list — restoring
+     * alphabetical requires re-entering the folder, which is a fair trade
+     * for keeping the state minimal. */
+    function openShufflePicker() {
+        pickerSetting = 'shuffle';
+        var cur = Settings.get('shuffle') ? 'on' : 'off';
+        openPicker(I18n.t('settings.shuffle'), [
+            { code: 'off', name: I18n.t('shuffle.offOption') },
+            { code: 'on',  name: I18n.t('shuffle.onOption') }
+        ], cur, function (val) {
+            applyShuffle(val === 'on');
+            refreshSettingsValues();
+            UI.toast(I18n.t('toast.shuffle', I18n.t(val === 'on' ? 'common.on' : 'common.off')));
+        });
+    }
+    function toggleShuffle() {
+        var next = !Settings.get('shuffle');
+        applyShuffle(next);
+        UI.toast(I18n.t('toast.shuffle', I18n.t(next ? 'common.on' : 'common.off')));
+    }
+    function applyShuffle(on) {
+        Settings.set('shuffle', !!on);
+        updateShuffleButton();
+        // If a playlist is live and shuffle just turned on, reshuffle
+        // the remaining items around the currently-playing one.
+        if (on && state.playlist.length > 1 && state.playlistIndex >= 0) {
+            state.playlist = shufflePlaylist(state.playlist, state.playlistIndex);
+            state.playlistIndex = 0;
+            updateNextPrevButtons();
+            updateOsdCount();
+        }
+    }
+    function updateShuffleButton() {
+        var btn = document.getElementById('btn-shuffle');
+        if (!btn) return;
+        btn.classList.toggle('shuffle-on', !!Settings.get('shuffle'));
+    }
+
+    /* ── Track menu ───────────────────────────────────────────────── */
+    /* "Audio" / "Subtitle (23)" — the count is what tells a user with a
+     * 20-track rip that the list they're looking at is complete and simply
+     * scrolls, rather than truncated. */
+    function setTrackSectionTitle(id, label, count) {
+        var h = document.getElementById(id);
+        if (h) h.textContent = count > 1 ? (label + ' (' + count + ')') : label;
+    }
+    /* Re-rendering while a track is being read out of the container must not
+     * throw the cursor back to the active row — the user may be part way
+     * down a 40-item list, and the progress label updates every few
+     * seconds. */
+    function focusedTrackRow() {
+        var el = document.querySelector('#track-menu li.focused');
+        var ul = el && el.parentNode;
+        if (!ul || (ul.id !== 'audio-tracks' && ul.id !== 'subtitle-tracks' && ul.id !== 'subtitle-style')) return null;
+        return { list: ul.id, index: [].indexOf.call(ul.children, el) };
+    }
+    function restoreTrackRowFocus(mark) {
+        if (!mark) return false;
+        var ul = document.getElementById(mark.list);
+        var li = ul && ul.children[mark.index];
+        if (!li) return false;
+        UI.focusOn(li);
+        return true;
+    }
+    /* Subtitle appearance rows in the CC menu (issue #149): one per
+     * setting, each opening the same picker Settings uses.  The value
+     * labels are updated in place rather than re-rendered, so the cursor
+     * can come back to the row after the picker closes. */
+    var STYLE_ROWS = [
+        { key: 'subtitleSize',     label: 'settings.subSize',     options: function () { return SubtitleStyle.forSize(); },     name: function (c) { return SubtitleStyle.nameForSize(c); } },
+        { key: 'subtitleFont',     label: 'settings.subFont',     options: function () { return SubtitleStyle.forFont(); },     name: function (c) { return SubtitleStyle.nameForFont(c); } },
+        { key: 'subtitleColor',    label: 'settings.subColor',    options: function () { return SubtitleStyle.forColor(); },    name: function (c) { return SubtitleStyle.nameForColor(c); } },
+        { key: 'subtitleWeight',   label: 'settings.subWeight',   options: function () { return SubtitleStyle.forWeight(); },   name: function (c) { return SubtitleStyle.nameForWeight(c); } },
+        { key: 'subtitlePosition', label: 'settings.subPosition', options: function () { return SubtitleStyle.forPosition(); }, name: function (c) { return SubtitleStyle.nameForPosition(c); } },
+        { key: 'subtitleBg',       label: 'settings.subBg',       options: function () { return SubtitleStyle.forBg(); },       name: function (c) { return SubtitleStyle.nameForBg(c); } }
+    ];
+    function renderStyleRows() {
+        var ul = document.getElementById('subtitle-style');
+        ul.innerHTML = '';
+        STYLE_ROWS.forEach(function (r) {
+            var li = document.createElement('li');
+            li.className = 'style-row';
+            var name = document.createElement('span');
+            name.textContent = I18n.t(r.label);
+            var val = document.createElement('span');
+            val.className = 'style-value';
+            val.dataset.setting = r.key;
+            val.textContent = r.name(Settings.get(r.key));
+            li.appendChild(name); li.appendChild(val);
+            li.addEventListener('click', function () {
+                openSubtitlePicker(r.key, I18n.t(r.label), r.options());
+            });
+            ul.appendChild(li);
+        });
+    }
+    function refreshStyleRows() {
+        var vals = document.querySelectorAll('#subtitle-style .style-value');
+        for (var i = 0; i < vals.length; i++) {
+            for (var j = 0; j < STYLE_ROWS.length; j++)
+                if (STYLE_ROWS[j].key === vals[i].dataset.setting)
+                    vals[i].textContent = STYLE_ROWS[j].name(Settings.get(STYLE_ROWS[j].key));
+        }
+    }
+    /* The OSD button the CC / INFO menu opened from, so Up and Down on the
+     * OSD carry on from there once the menu closes (same hidden-row cursor
+     * problem as the picker, see pickerReturnTo). */
+    var trackMenuReturnTo = null;
+    function rememberMenuOpener() {
+        var had = document.querySelector('.focused');
+        if (had && !had.closest('#track-menu') && !had.closest('#file-info') && !had.closest('#picker'))
+            trackMenuReturnTo = had;
+    }
+    /* Where the cursor and the list were when the CC menu last closed, and
+     * for which file.  Opening it again on the same file goes back there;
+     * it used to start from the playing track every time, and the list was
+     * seen scrolling up to it (issue #196). */
+    var trackMenuLeftAt = null;
+    function openTrackMenu() {
+        var keepFocus = focusedTrackRow();
+        var fresh = document.getElementById('track-menu').classList.contains('hidden');
+        if (fresh) rememberMenuOpener();
+        var t = Player.getTracks();
+        var aUL = document.getElementById('audio-tracks');
+        var sUL = document.getElementById('subtitle-tracks');
+        aUL.innerHTML = ''; sUL.innerHTML = '';
+        setTrackSectionTitle('audio-tracks-title', I18n.t('tracks.audio'), t.audio.length);
+        // Count only real, selectable tracks: not the synthetic "Off" row and
+        // not the "+N can't be drawn" note.
+        var subCount = 0;
+        t.subtitle.forEach(function (tr) { if (!tr.off && !tr.muted) subCount++; });
+        setTrackSectionTitle('subtitle-tracks-title', I18n.t('tracks.subtitle'), subCount);
+
+        if (!t.audio.length) {
+            aUL.innerHTML = '<li class="muted">' + escapeHtml(I18n.t('tracks.oneAudio')) + '</li>';
+        } else {
+            t.audio.forEach(function (tr) {
+                var li = document.createElement('li');
+                li.textContent = tr.name;
+                if (tr.active) li.classList.add('active');
+                li.addEventListener('click', function () {
+                    Player.setAudioTrack(tr.index);
+                    UI.toast(I18n.t('toast.audio', tr.name));
+                    markActiveTrack(li);
+                });
+                aUL.appendChild(li);
+            });
+        }
+
+        // Subtitle list always has at least the "Off" entry from getTracks()
+        t.subtitle.forEach(function (tr) {
+            var li = document.createElement('li');
+            li.textContent = tr.name;
+            if (tr.active) li.classList.add('active');
+            // Informational rows (e.g. "+3 embedded tracks this TV can't
+            // draw") are shown but not selectable — .muted keeps them out of
+            // the focus order too.
+            if (tr.muted) { li.classList.add('muted'); sUL.appendChild(li); return; }
+            li.addEventListener('click', function () {
+                // The row, not just its index: a track AVPlay can't select
+                // is read out of the container instead, and that path needs
+                // the container's own track number.
+                var how = Player.setSubtitleTrack(tr.off ? -1 : tr);
+                // 'extracting' announces itself through onsubnotice — a
+                // second toast here would only overwrite it.
+                if (how !== 'extracting') {
+                    UI.toast(I18n.t(how === null ? 'tracks.cantShow' : 'toast.subtitle', tr.name));
+                }
+                if (how !== null) markActiveTrack(li);
+            });
+            sUL.appendChild(li);
+        });
+        renderStyleRows();
+
+        document.getElementById('track-menu').classList.remove('hidden');
+        UI.refreshFocusables();
+        // Where the user already was, if this is a re-render.  Otherwise
+        // where they left the menu on this file, else the currently-active
+        // track, else the first real (non-muted) track item, else the Close
+        // button.
+        if (restoreTrackRowFocus(keepFocus)) return;
+        if (fresh) {
+            var body = document.getElementById('track-menu-body');
+            var left = trackMenuLeftAt && trackMenuLeftAt.uri === state.playingUri ? trackMenuLeftAt : null;
+            // Set before the cursor lands, so the list is not seen moving.
+            body.scrollTop = left ? left.scroll : 0;
+            if (left && restoreTrackRowFocus(left.row)) return;
+        }
+        var first = document.querySelector('#track-menu .active') ||
+                    document.querySelector('#track-menu .track-section li:not(.muted)') ||
+                    document.querySelector('#track-menu button');
+        if (first) UI.focusOn(first);
+    }
+    /* Picking a track leaves the menu open, so audio and subtitles can be
+     * set in one visit; Back or Close dismisses it. */
+    function markActiveTrack(li) {
+        [].forEach.call(li.parentNode.children, function (el) { el.classList.remove('active'); });
+        li.classList.add('active');
+    }
+    function closeTrackMenu() {
+        var wasOpen = !document.getElementById('track-menu').classList.contains('hidden') ||
+                      !document.getElementById('file-info').classList.contains('hidden');
+        if (!document.getElementById('track-menu').classList.contains('hidden')) {
+            trackMenuLeftAt = { uri:    state.playingUri,
+                                row:    focusedTrackRow(),
+                                scroll: document.getElementById('track-menu-body').scrollTop };
+        }
+        document.getElementById('track-menu').classList.add('hidden');
+        document.getElementById('file-info').classList.add('hidden');
+        UI.refreshFocusables();
+        var back = trackMenuReturnTo; trackMenuReturnTo = null;
+        if (wasOpen && back && back.offsetParent !== null && state.view === 'player') UI.focusOn(back);
+    }
+
+    /* INFO (issue #128): what's playing, as far as the player can tell —
+     * codec and picture size, HDR (with a warning for Dolby Vision, which
+     * no Samsung TV decodes), the audio tracks, how many subtitle tracks,
+     * the duration.  Rows the player knows nothing about are left out. */
+    function toggleFileInfo() {
+        var panel = document.getElementById('file-info');
+        if (!panel.classList.contains('hidden')) { closeTrackMenu(); return; }
+        closeTrackMenu();
+        rememberMenuOpener();
+        var d = Player.describe();
+        var dl = document.getElementById('file-info-list');
+        dl.innerHTML = '';
+        function row(label, value, warn) {
+            if (!value) return;
+            var dt = document.createElement('dt'), dd = document.createElement('dd');
+            dt.textContent = label;
+            if (Array.isArray(value)) value.forEach(function (v, i) {
+                if (i) dd.appendChild(document.createElement('br'));
+                dd.appendChild(document.createTextNode(v));
+            }); else dd.textContent = value;
+            if (warn) dd.className = 'warn';
+            dl.appendChild(dt); dl.appendChild(dd);
+        }
+        var size = d.video.width && d.video.height ? d.video.width + ' × ' + d.video.height : '';
+        row(I18n.t('info.video'), [d.video.codec, size].filter(Boolean).join(' · '));
+        // As the stream declares it; AVPlay doesn't report one for every file.
+        if (d.video.bitrate > 0) row(I18n.t('info.bitrate'), (d.video.bitrate / 1e6).toFixed(1) + ' Mbps');
+        if (d.hdr) {
+            var h = d.hdr, text, warn = false;
+            if (h.kind === 'DV' && h.base) {
+                // Dolby Vision with HDR10+ along: the TV plays the HDR10+,
+                // so there is nothing to warn about (issue #200).
+                text = I18n.t('info.hdr10plus') + ' (Dolby Vision ' + (h.profile || '?') + ')';
+            } else if (h.kind === 'DV') {
+                warn = true;
+                text = h.profile === 5 ? I18n.t('info.dv5') : I18n.t('info.dv', h.profile || '?');
+            } else text = I18n.t(h.kind === 'HDR10+' ? 'info.hdr10plus' : h.kind === 'HDR10' ? 'info.hdr10'
+                               : h.kind === 'HLG' ? 'info.hlg' : 'info.sdr');
+            row(I18n.t('info.hdr'), text, warn);
+        }
+        row(I18n.t('tracks.audio'), d.audio.length ? d.audio : '');
+        row(I18n.t('tracks.subtitle'), d.subtitles ? String(d.subtitles) : I18n.t('info.none'));
+        row(I18n.t('info.duration'), d.duration > 0 ? fmtTime(d.duration) : '');
+        row(I18n.t('info.container'), d.container);
+        if (!dl.childElementCount) row(I18n.t('info.video'), I18n.t('info.unknown'));
+        panel.classList.remove('hidden');
+        UI.refreshFocusables();
+        UI.focusOn(panel.querySelector('button'));
+        if (typeof Debug !== 'undefined') Debug.player('file info: ' + JSON.stringify(d));
+    }
+
+    /* Type a digit from a remote number key (0-9) into the focused text field.
+     * The TV's on-screen keyboard handles letters; the hardware number keys
+     * arrive as key events that the browser doesn't insert on their own, so we
+     * insert them ourselves (handy for IP / port / numeric entry). Returns true
+     * if a field actually took the digit. */
+    function typeDigitIntoField(digit) {
+        var el = document.querySelector('.focused') || document.activeElement;
+        if (!el || el.tagName !== 'INPUT') return false;
+        var t = (el.type || 'text').toLowerCase();
+        if (t !== 'text' && t !== 'password' && t !== 'search' && t !== 'tel' && t !== 'number') return false;
+        var ch = String(digit);
+        try {
+            var s = el.selectionStart, e = el.selectionEnd;
+            if (s != null && e != null) {
+                el.value = el.value.slice(0, s) + ch + el.value.slice(e);
+                el.selectionStart = el.selectionEnd = s + ch.length;
+            } else { el.value += ch; }
+        } catch (ex) { el.value += ch; }
+        return true;
+    }
+
+    function isTextField(el) {
+        return !!el && el.tagName === 'INPUT';
+    }
+
+    /* A text field holds the cursor read-only (UI.focusOn), so that landing
+     * on it never opens the on-screen keyboard.  OK makes it editable and
+     * focuses it afresh, which is what raises the keyboard (issue #174). */
+    function openKeyboardFor(el) {
+        if (!el.readOnly) return;
+        el.readOnly = false;
+        try { el.blur(); el.focus(); } catch (e) {}
+    }
+
+    /* A character typed on a USB or Bluetooth keyboard goes straight into
+     * the field under the cursor, without OK first. */
+    function unlockForTyping(ev) {
+        var el = document.activeElement;
+        if (!isTextField(el) || !el.readOnly || !el.classList.contains('focused')) return;
+        var typed = ev && typeof ev.key === 'string' && ev.key.length === 1 &&
+                    !ev.ctrlKey && !ev.altKey && !ev.metaKey;
+        if (typed || (ev && (ev.key === 'Backspace' || ev.key === 'Delete'))) el.readOnly = false;
+    }
+
+    /* Left / Right in a text field move the cursor through what's typed, so
+     * a typo can be fixed (issue #115); only past either end do they move
+     * focus on.  The key is then left to the browser. */
+    function caretCanMove(delta) {
+        var el = document.activeElement;
+        if (!isTextField(el) || !el.classList.contains('focused')) return false;
+        try {
+            var s = el.selectionStart, e = el.selectionEnd;
+            if (s == null || e == null) return false;
+            return delta < 0 ? e > 0 : s < el.value.length;
+        } catch (ex) { return false; }
+    }
+
+    /* Number-key seek: digit n → n × 10 % of the duration.  Returns false
+     * when an overlay owns the keys or the duration isn't known yet. */
+    function seekToTenth(digit) {
+        if (!document.getElementById('error-overlay').classList.contains('hidden') ||
+            !document.getElementById('track-menu').classList.contains('hidden') ||
+            !document.getElementById('picker').classList.contains('hidden')) return false;
+        var dur = Player.duration() || lastProgress.duration;
+        if (digit > 0 && !dur) return false;
+        var target = digit ? Math.floor(dur * digit / 10) : 0;
+        if (scrub.active) cancelScrub(false);
+        Player.seekTo(target);
+        updateProgress(target, dur || lastProgress.duration);
+        flashOSD();
+        UI.toast(digit ? I18n.t('player.jumped', digit * 10, fmtTime(target)) : I18n.t('player.restarted'));
+        return true;
+    }
+
+    /* ── Global remote key dispatcher ─────────────────────────────── */
+    function globalKeyHandler(code, ev) {
+        var K = Remote.KEY;
+        if (typeof Debug !== 'undefined') Debug.key('code=' + code + ' view=' + state.view);
+
+        if (state.background && state.view !== 'player' && backgroundKeys(code)) return true;
+
+        // Remote number buttons (0-9) type into a focused text field, so the
+        // hardware keys work alongside the on-screen keyboard. Only consumes the
+        // key when a text field actually took it, otherwise it falls through.
+        if (code >= K.ZERO && code <= K.NINE && typeDigitIntoField(code - K.ZERO)) return true;
+        unlockForTyping(ev);
+
+        // In the player, the number keys jump by tenths: 0 restarts, 1–9 go
+        // to 10 %–90 % of the file (issue #78).  Only when nothing modal is
+        // up, and only for files with a known duration (0 always works).
+        if (code >= K.ZERO && code <= K.NINE && state.view === 'player' &&
+            seekToTenth(code - K.ZERO)) return true;
+
+        // URL input view: OK on the field opens the on-screen keyboard (see
+        // ENTER below), and the keyboard's Done moves on to the Play button.
+        // The keyboard's Done in the playlist filter: filter now, then on to
+        // the first result.
+        if (state.view === 'browse' && code === K.IME_DONE && document.activeElement &&
+            document.activeElement.id === 'playlist-filter' && state.playlistView) {
+            clearTimeout(filterTimer);
+            // A composing keyboard layout may still be committing its last
+            // word when Done arrives, so the field is read a moment later.
+            var field = document.activeElement;
+            lastFilterEvent = 'done';
+            setTimeout(function () {
+                if (!state.playlistView || state.view !== 'browse') return;
+                state.playlistView.filter = field.value;
+                renderPlaylist();
+            }, 50);
+            return true;
+        }
+
+        if (state.view === 'url') {
+            if (code === K.BACK) {
+                if (!document.getElementById('picker').classList.contains('hidden')) {
+                    closePicker();
+                    if (savedMenuFor) focusSaved(savedMenuFor, 'saved-menu');
+                } else if (savedEditing !== null) closeSavedEdit();
+                else backToHome();
+                return true;
+            }
+            // In the save form the keyboard's Done goes on to the URL, then saves.
+            if (code === K.IME_DONE && savedEditing !== null && document.activeElement) {
+                if (document.activeElement.id === 'saved-name') {
+                    UI.focusOn(document.getElementById('saved-url'));
+                    return true;
+                }
+                if (document.activeElement.id === 'saved-url') { finishSavedEdit(); return true; }
+            }
+            // Done on the URL field fills it in and lands on Play, so Save
+            // and the other buttons are one step away rather than the
+            // stream already playing (issue #126).
+            if (code === K.IME_DONE && document.activeElement &&
+                document.activeElement.id === 'url-input') {
+                UI.focusOn(document.querySelector('#view-url [data-action="open-current-url"]'));
+                return true;
+            }
+        }
+
+        // When the error overlay is up, route ALL navigation/activation to it
+        // (no seeking, no OSD flashing — the only thing on screen that matters
+        // is the "Back to Home" button).
+        var errorUp = !document.getElementById('error-overlay').classList.contains('hidden');
+
+        // Track menu / settings picker open? Routes through normal focus.
+        var trackMenuOpen = !document.getElementById('track-menu').classList.contains('hidden') ||
+                            !document.getElementById('file-info').classList.contains('hidden');
+        var pickerOpen    = !document.getElementById('picker').classList.contains('hidden');
+        // OSD currently visible? Determines whether keys navigate within OSD
+        // or perform seek shortcuts.
+        var osdVisible = !document.getElementById('osd-bottom').classList.contains('hidden');
+
+        switch (code) {
+            // Player view key mapping (issue #28 part 2 + fast seeking):
+            //   Up/Down  → cycle between OSD buttons (no-op when OSD hidden,
+            //              just brings it up)
+            //   Left     → scrub backward (starts at 10 s, accelerates when
+            //              held/tapped rapidly, up to 1–2 % of the duration)
+            //   Right    → scrub forward, same acceleration
+            //   FF/RW    → same scrub with a 30 s floor
+            // Scrub steps only preview on the progress bar; the real seek is
+            // committed after a short pause in input, or instantly on OK.
+            // BACK during a scrub cancels it without seeking.
+            case K.UP:
+                if (state.view === 'player' && !errorUp && !trackMenuOpen) {
+                    if (!osdVisible) { flashOSD(); return true; }
+                    UI.moveFocusCyclic(-1);
+                    flashOSD();
+                    return true;
+                }
+                if (state.view === 'settings' && !pickerOpen) {
+                    scrollSettingsIfNoFocusMove(-200, 'up');
+                    return true;
+                }
+                UI.moveFocus('up');
+                return true;
+            case K.DOWN:
+                if (state.view === 'player' && !errorUp && !trackMenuOpen) {
+                    if (!osdVisible) { flashOSD(); return true; }
+                    UI.moveFocusCyclic(+1);
+                    flashOSD();
+                    return true;
+                }
+                if (state.view === 'settings' && !pickerOpen) {
+                    scrollSettingsIfNoFocusMove(+200, 'down');
+                    return true;
+                }
+                UI.moveFocus('down');
+                return true;
+            case K.LEFT:
+                if (state.view === 'player' && !errorUp && !trackMenuOpen) {
+                    scrubStep(-1, 10000);
+                    return true;
+                }
+                if (caretCanMove(-1)) return false;
+                if (browseShowing() && !pickerOpen && forgetWatchedRow()) return true;
+                UI.moveFocus('left');  return true;
+            case K.RIGHT:
+                if (state.view === 'player' && !errorUp && !trackMenuOpen) {
+                    scrubStep(+1, 10000);
+                    return true;
+                }
+                if (caretCanMove(+1)) return false;
+                if (browseShowing() && !pickerOpen && (toggleSavedChannel() || toggleFavoriteRow())) return true;
+                UI.moveFocus('right'); return true;
+            case K.ENTER:
+                // In player view: OK activates the focused OSD button if the OSD
+                // is up (so Stop / CC-Audio / etc. are reachable).  If the OSD
+                // is hidden, OK toggles play/pause AND brings the OSD up —
+                // matches YouTube-on-TV / Netflix, and gives users whose
+                // remote's dedicated Play/Pause hard key isn't delivered to
+                // the app (Smart Monitor M5 and friends — issues #42, #57)
+                // a working way to pause without opening the OSD first.
+                if (state.view === 'player' && !errorUp && !trackMenuOpen) {
+                    if (scrub.active) { commitScrub(); return true; }
+                    if (!osdVisible) { Player.togglePause(); flashOSD(); return true; }
+                    if (!UI.activateFocused()) flashOSD();
+                    return true;
+                }
+                // A text field: let OK through untouched.  That key press is
+                // the user action that opens the on-screen keyboard — merely
+                // landing on the field no longer does (config.xml, issue #111).
+                if (!UI.activateFocused() && isTextField(document.activeElement)) {
+                    openKeyboardFor(document.activeElement);
+                    return false;
+                }
+                return true;
+            case K.INFO:
+                if (state.view === 'player' && !errorUp) { toggleFileInfo(); return true; }
+                return false;
+            case K.BACK:
+                if (pickerOpen)                 { closePicker();     return true; }
+                if (trackMenuOpen)              { closeTrackMenu();  return true; }
+                // A dead channel is routine in an IPTV list: back to the list,
+                // not all the way home.
+                if (errorUp && state.origin === 'playlist') { exitPlayer(); return true; }
+                if (errorUp)                    { backToHome();      return true; }
+                if (state.view === 'browse' && state.listBack) {
+                    var listBack = state.listBack; state.listBack = null;
+                    listBack();
+                    return true;
+                }
+                if (state.view === 'browse')    { browseUp();        return true; }
+                if (state.view === 'player' && scrub.active) { cancelScrub(true); return true; }
+                if (state.view === 'player' && state.playingIsAudio) { minimizePlayer(); return true; }
+                // Controls on screen over a video: Back puts them away, and
+                // only the next Back leaves the player (issue #174).
+                if (state.view === 'player' && osdVisible) {
+                    clearTimeout(osdHideTimer);
+                    showOSD(false);
+                    return true;
+                }
+                if (state.view === 'player')    { exitPlayer();      return true; }
+                if (state.view === 'url')       { backToHome();      return true; }
+                if (state.view === 'settings')  { backToHome();      return true; }
+                /* Home view: explicitly exit the app rather than trusting the
+                 * TV launcher to intercept an unhandled BACK — that fallback
+                 * doesn't fire on Smart Monitors, leaving the user with no
+                 * way out (issue #57). */
+                if (state.view === 'home')      { exitApp();         return true; }
+                return false;
+            case K.PLAY:
+            case K.PAUSE:
+            case K.PLAYPAUSE:
+                if (state.view === 'player') {
+                    if (scrub.active) commitScrub();
+                    Player.togglePause(); flashOSD(); return true;
+                }
+                if (code !== K.PAUSE && !pickerOpen && playFocusedRow()) return true;
+                return false;
+            case K.STOP:
+                if (state.view === 'player') { exitPlayer(); return true; }
+                return false;
+            // Channel ± and the track keys step through the list (issue #105).
+            case K.CH_UP: case K.TRACK_NEXT:
+                if (state.view === 'player' && !errorUp) {
+                    if (!playNext(false)) UI.toast(I18n.t('player.noNext'));
+                    return true;
+                }
+                return false;
+            case K.CH_DOWN: case K.TRACK_PREV:
+                if (state.view === 'player' && !errorUp) { handlePrev(); return true; }
+                return false;
+            case K.REWIND:
+                if (state.view === 'player') { scrubStep(-1, 30000); return true; }
+                return false;
+            case K.FF:
+                if (state.view === 'player') { scrubStep(+1, 30000); return true; }
+                return false;
+        }
+        return false;
+    }
+
+    /* ── Auto-apply preferred audio + subtitle language ─────────────
+     * Called after the player reaches state=PLAYING so the AVPlay/HTML5
+     * track list is populated.  Finds the first track whose name (or, for
+     * HTML5 external subs, lang tag) matches the preferred ISO code and
+     * activates it.  Subtitle 'off' explicitly disables.  No-op if the
+     * preference is empty (Auto). */
+    /* Pick the audio track to play, balancing two goals:
+     *   1. the user's preferred audio language (Settings → audioLang), and
+     *   2. actually getting sound — Samsung TVs can't decode DTS/TrueHD, so a
+     *      track flagged `unsupported` by Player.getTracks() plays silently.
+     * Priority: preferred-language + decodable  >  any decodable  >  the
+     * preferred-language track even if silent (at least it's the right
+     * language).  Only switches when it improves on the current/default track,
+     * and surfaces a toast so the user understands a silent file. */
+    function chooseAudioTrack(tracks) {
+        var audio = (tracks && tracks.audio) || [];
+        if (!audio.length) return;
+
+        var pref = (Settings.get('audioLang') || '').toLowerCase();
+        function langMatches(t) {
+            if (!pref) return false;
+            // Shared with the subtitle picker: matches the language tag, the
+            // ISO 639-2 spelling ('ger', 'vie'), the English name and the
+            // endonym — see LanguageList.matchScore in settings.js.
+            return LanguageList.matchScore(pref, t.lang, t.name) > 0;
+        }
+        function firstSupported(list) {
+            for (var i = 0; i < list.length; i++) if (!list[i].unsupported) return list[i];
+            return null;
+        }
+
+        var active = null;
+        for (var i = 0; i < audio.length; i++) if (audio[i].active) { active = audio[i]; break; }
+
+        var target = null;
+        if (pref) {
+            var matchSupported = null, matchAny = null;
+            for (var j = 0; j < audio.length; j++) {
+                if (!langMatches(audio[j])) continue;
+                if (!matchAny) matchAny = audio[j];
+                if (!audio[j].unsupported && !matchSupported) matchSupported = audio[j];
+            }
+            if (matchSupported)      target = matchSupported;          // ideal
+            else if (matchAny)       target = firstSupported(audio) || matchAny;
+        }
+        // No preference (or none usable): only step in if the current track is
+        // undecodable but a decodable one exists.
+        if (!target && active && active.unsupported) target = firstSupported(audio);
+
+        if (target && (!active || target.index !== active.index)) {
+            Player.setAudioTrack(target.index);
+            if (active && active.unsupported && !target.unsupported)
+                UI.toast(target.codec && active.codec
+                    ? I18n.t('audio.switched', target.codec, active.codec)
+                    : I18n.t('audio.switchedGeneric'));
+            if (typeof Debug !== 'undefined')
+                Debug.player('chooseAudioTrack → ' + target.name +
+                             ' (active was ' + (active ? active.name : 'none') + ')');
+        }
+
+        // If we still can't get a decodable track, tell the user why it's silent.
+        var finalT = target || active;
+        if (finalT && finalT.unsupported && !firstSupported(audio)) {
+            UI.toast(I18n.t('audio.noneDecodable', finalT.codec || 'DTS/TrueHD'));
+        }
+    }
+
+    var prefsAppliedFor = null;
+    var subPrefSettled  = false;
+    function applyLanguagePreferences() {
+        // Only apply once per file to avoid clobbering manual selections
+        if (prefsAppliedFor === state.playingUri) return;
+        prefsAppliedFor = state.playingUri;
+        subPrefSettled  = false;
+
+        var prefSub   = Settings.get('subtitleLang');
+        var tracks    = Player.getTracks();
+
+        // Audio: honour the language preference, but never leave the user on a
+        // track the TV can't decode (DTS/TrueHD) when a playable one exists.
+        chooseAudioTrack(tracks);
+
+        // Subtitle: 'off' explicit, '' auto (sidecar, else the file's
+        // default track), code → match
+        if (prefSub === 'off') {
+            Player.setSubtitleTrack(-1);
+            subPrefSettled = true;
+            if (typeof Debug !== 'undefined') Debug.player('subtitle pref: off (silent)');
+        } else if (prefSub) {
+            applySubtitlePreference(prefSub, tracks);
+        } else {
+            subPrefSettled = true;
+            if (!adoptSidecarSubtitle(tracks)) adoptFileDefaultSubtitle(tracks);
+        }
+    }
+
+    /* 'Auto (file default)', first half: a subtitle file next to the video
+     * (issue #165).  Which one is LanguageList.pickAutoSubtitle's call —
+     * the untagged Film.txt, else the one in the app's language, else the
+     * only one there is.  The AVPlay backend has usually applied it already
+     * before play() (player.js, the no-seek point); then it is just left
+     * showing rather than re-read.  The HTML5 backend gets it here. */
+    function adoptSidecarSubtitle(tracks) {
+        var sidecars = [];
+        for (var j = 0; j < tracks.subtitle.length; j++) {
+            var st = tracks.subtitle[j];
+            if (st.off || st.muted) continue;
+            if (st.type === 'AVPLAY_EXTERNAL' || st.type === 'HTML5_EXTERNAL') sidecars.push(st);
+        }
+        var pick = LanguageList.pickAutoSubtitle(sidecars, I18n.current());
+        if (!pick) return false;
+        if (!pick.active) {
+            var how = Player.setSubtitleTrack(pick);
+            if (typeof Debug !== 'undefined')
+                Debug.player('subtitle pref: auto → subtitle file ' + pick.name + ' (' + how + ')');
+        } else if (typeof Debug !== 'undefined') {
+            Debug.player('subtitle pref: auto → subtitle file ' + pick.name + ' (already showing)');
+        }
+        return true;
+    }
+
+    /* 'Auto (file default)': show the track the file itself marks default.
+     * AVPlay opens with that track current, and used to leave it there:
+     * the CC menu marked it selected, but the subtitle callback stays gated
+     * until a track is selected through Player.setSubtitleTrack, so nothing
+     * reached the screen until the user toggled it off and on (issue #73).
+     * Select it the way the CC menu does, so what the menu says and what
+     * the screen shows are the same thing. */
+    function adoptFileDefaultSubtitle(tracks) {
+        for (var j = 0; j < tracks.subtitle.length; j++) {
+            var st = tracks.subtitle[j];
+            if (st.off || st.muted || !st.avCurrent) continue;
+            var how = Player.setSubtitleTrack(st);
+            if (typeof Debug !== 'undefined')
+                Debug.player('subtitle pref: auto → file default ' + st.name + ' (' + how + ')');
+            return true;
+        }
+        if (typeof Debug !== 'undefined')
+            Debug.player('subtitle pref: auto — file has no default subtitle track');
+        return false;
+    }
+
+    /* Score every candidate and take the best.  External subs are reliable
+     * on this firmware and embedded ones often aren't, so they win ties. */
+    function applySubtitlePreference(prefSub, tracks) {
+        var wantSub   = prefSub.toLowerCase();
+        var bestMatch = null;
+        var bestScore = 0;
+        for (var j = 0; j < tracks.subtitle.length; j++) {
+            var st = tracks.subtitle[j];
+            if (st.off || st.muted) continue;
+
+            var sc = LanguageList.matchScore(wantSub, st.lang, st.name);
+            if (!sc) continue;
+            if (st.type === 'AVPLAY_EXTERNAL' || st.type === 'HTML5_EXTERNAL') sc += 15;
+
+            if (sc > bestScore) { bestScore = sc; bestMatch = st; }
+        }
+        if (bestMatch) {
+            subPrefSettled = true;
+            Player.setSubtitleTrack(bestMatch);
+            if (typeof Debug !== 'undefined')
+                Debug.player('applied subtitle pref ' + prefSub + ' → ' + bestMatch.name +
+                             ' (score ' + bestScore + ')');
+            return true;
+        }
+        if (typeof Debug !== 'undefined')
+            Debug.player('subtitle pref ' + prefSub + ': no matching track in ' +
+                         tracks.subtitle.map(function (x) { return x.name; }).join(' / '));
+        return false;
+    }
+
+    /* The container's own track list is read after playback starts, so a
+     * preferred language that only exists in the tail of a 40-track mux
+     * becomes matchable a second or two late.  Retry then — but never over
+     * the top of a subtitle that is already showing, which would undo a
+     * choice the user just made by hand. */
+    function retrySubtitlePreference() {
+        if (subPrefSettled) return;
+        if (prefsAppliedFor !== state.playingUri) return;
+        var prefSub = Settings.get('subtitleLang');
+        if (!prefSub || prefSub === 'off') { subPrefSettled = true; return; }
+        var tracks = Player.getTracks();
+        if (!tracks.subtitle.length || !tracks.subtitle[0].active) return;   // one is showing
+        applySubtitlePreference(prefSub, tracks);
+    }
+
+    /* On the settings view, after the last focusable row there's a TV-info
+     * panel that has no focusables.  Up/Down should:
+     *   1. Try to move focus geometrically (noWrap = don't cyclic-fallback).
+     *   2. If no element is in that direction, scroll the settings-content
+     *      panel instead so the user can read past the bottom of the info.
+     * Without noWrap the cyclic fallback would jump focus back to the
+     * opposite end and never trigger the scroll. */
+    function scrollSettingsIfNoFocusMove(dy, dir) {
+        if (UI.moveFocus(dir, /*noWrap*/ true)) return;   // focus moved, done
+        var c = document.querySelector('.settings-content');
+        if (c) {
+            if (c.scrollBy) c.scrollBy({ top: dy, behavior: 'smooth' });
+            else            c.scrollTop += dy;
+        }
+    }
+
+    /* ── Helpers ──────────────────────────────────────────────────── */
+    function prettifyRootName(name) {
+        if (!name) return I18n.t('root.unknown');
+        if (/^removable.*/i.test(name)) return I18n.t('browse.usbTitle');
+        if (/^usb/i.test(name)) return I18n.t('browse.usbTitle');
+        if (name === 'downloads') return I18n.t('root.downloads');
+        if (name === 'videos')    return I18n.t('root.videos');
+        if (name === 'music')     return I18n.t('root.music');
+        if (name === 'images')    return I18n.t('root.pictures');
+        if (name === 'documents') return I18n.t('root.documents');
+        return name.charAt(0).toUpperCase() + name.slice(1);
+    }
+
+    function escapeHtml(s) {
+        return String(s == null ? '' : s)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    // Public hooks used by js/smb.js to hand SMB playback back to the app so it
+    // reuses next/prev, auto-play, recent & watched tracking.
+    window.VlcApp = {
+        play: playFromList, home: backToHome, openSettings: openSettings,
+        // smb.js hands a playlist on a share over the same way.
+        openPlaylist: openPlaylist, maxPlaylistBytes: MAX_PLAYLIST_BYTES,
+        // …and marks the song playing on in the background in its lists.
+        markNowPlaying: markNowPlaying,
+        // server.js uses this to let the user choose when a LAN scan turns up
+        // more than one transcode server.
+        openPicker: openPicker
+    };
+
+    if (document.readyState === 'loading')
+        document.addEventListener('DOMContentLoaded', init);
+    else
+        init();
+
+})();
