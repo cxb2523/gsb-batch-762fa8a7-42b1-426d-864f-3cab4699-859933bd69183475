@@ -8,11 +8,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/PatrickSt1991/tessel-tizen-tv/transcode-server/internal/config"
@@ -87,8 +91,34 @@ func main() {
 		log.Printf("not configured yet — open http://<this-box>%s to set your SMB share", addr)
 	}
 	log.Printf("listening on %s", addr)
-	if err := httpSrv.ListenAndServe(); err != nil {
-		log.Fatalf("http: %v", err)
+
+	// Shut down cleanly on Ctrl+C / docker stop (SIGTERM): stop the HTTP
+	// listener, then stop every transcode session so ffmpeg children and
+	// their segment directories are reclaimed instead of orphaned.
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+		}
+		close(serveErr)
+	}()
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			log.Fatalf("http: %v", err)
+		}
+	case <-sigCtx.Done():
+		log.Printf("shutdown signal received — stopping transcode sessions")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("http shutdown: %v", err)
+		}
+		cancel()
+		mgr.Close()
+		log.Printf("stopped")
 	}
 }
 

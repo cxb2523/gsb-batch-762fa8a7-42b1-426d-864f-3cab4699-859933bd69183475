@@ -17,13 +17,31 @@ var nowFn = time.Now
 
 // idleTimeout kills a session whose playlist/segments haven't been requested in
 // a while — i.e. the user stopped watching or moved on.
-const idleTimeout = 90 * time.Second
+var idleTimeout = envDuration("IDLE_TIMEOUT", 90*time.Second)
+
+// reapInterval is how often the idle reaper sweeps sessions and stale probes.
+const reapInterval = 15 * time.Second
 
 // probeTTL is how long an ffprobe result is reused. With smart routing the TV
 // asks /api/probe right before it plays a file, and when the answer is "through
 // the server" /play has to probe the same file again — the cache makes that
-// second ffprobe over SMB free.
-const probeTTL = 10 * time.Minute
+// second ffprobe over SMB free. The cache is keyed by source only: the media
+// info (codec/channels) is a property of the file and never changes when the
+// surround policy does, while the policy decision is recomputed on every use.
+var probeTTL = envDuration("PROBE_TTL", 10*time.Minute)
+
+// envDuration reads a duration from the environment, falling back to def when
+// the variable is unset or unparseable. It is a test/verification seam (the
+// end-to-end switch test shortens PROBE_TTL to observe re-probing after
+// expiry); production defaults are the values the product has always used.
+func envDuration(key string, def time.Duration) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return def
+}
 
 // RawURLFunc builds the internal HTTP URL ffmpeg should read for a file on a
 // share or a WebDAV server. (Injected so this package doesn't import the
@@ -43,8 +61,23 @@ type Manager struct {
 	surround SurroundFunc
 
 	mu       sync.Mutex
-	sessions map[string]*session
-	probes   map[string]probed // Source.key() -> last ffprobe result
+	sessions map[string]*session // session id (source+policy) -> live session
+	// sourceCur maps Source.key() to the session id that currently serves
+	// that source. The session id already encodes the surround policy, so a
+	// policy switch mints a new id; this index is what lets EnsureSession
+	// find and supersede the previous policy's session for the SAME file —
+	// without ever touching sessions for other sources the user is watching.
+	sourceCur map[string]string
+	probes    map[string]probed // Source.key() -> last ffprobe result
+
+	// createMu serializes the detach-old / start-new critical section per
+	// Manager so two concurrent plays of one file can't leave two current
+	// sessions for the same source. It is never held while waiting for the
+	// first segment or while serving HLS requests.
+	createMu sync.Mutex
+
+	closeOnce sync.Once
+	stopCh    chan struct{}
 }
 
 type probed struct {
@@ -63,10 +96,32 @@ func NewManager(caps *Caps, workDir string, rawURL RawURLFunc, surround Surround
 	for _, e := range entries {
 		os.RemoveAll(e)
 	}
-	m := &Manager{caps: caps, workDir: workDir, rawURL: rawURL, surround: surround,
-		sessions: map[string]*session{}, probes: map[string]probed{}}
+	m := &Manager{
+		caps: caps, workDir: workDir, rawURL: rawURL, surround: surround,
+		sessions:  map[string]*session{},
+		sourceCur: map[string]string{},
+		probes:    map[string]probed{},
+		stopCh:    make(chan struct{}),
+	}
 	go m.reap()
 	return m, nil
+}
+
+// Close stops every live session and the reaper. It is used on server
+// shutdown so no encoder child or segment directory is left behind.
+func (m *Manager) Close() {
+	m.closeOnce.Do(func() { close(m.stopCh) })
+	m.mu.Lock()
+	all := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		all = append(all, s)
+	}
+	m.sessions = map[string]*session{}
+	m.sourceCur = map[string]string{}
+	m.mu.Unlock()
+	for _, s := range all {
+		s.stop()
+	}
 }
 
 // Source is what one session reads from. Exactly one form is set: SMBPath for
@@ -139,24 +194,34 @@ func (m *Manager) Caps() *Caps { return m.caps }
 // (after probing + deciding) if one isn't already running. It blocks until the
 // first segment exists so the caller can immediately redirect AVPlay to the
 // playlist.
+//
+// The session id includes the live surround policy, so switching the policy
+// and playing the same file again reaches a different id and starts a fresh
+// encoder with the new audio plan. Before the new session is published, the
+// previous session for the SAME source (the old policy's stream) is detached
+// and stopped — its ffmpeg is killed and its segment directory removed — so a
+// switch never leaves old-policy encoders or temp dirs accumulating. Sessions
+// for other sources are never touched.
 func (m *Manager) EnsureSession(ctx context.Context, src Source) (*session, error) {
 	surround := m.surroundMode()
-	id := idFor(src.key(), surround)
+	srcKey := src.key()
+	id := idFor(srcKey, surround)
 
-	m.mu.Lock()
-	if s, ok := m.sessions[id]; ok && !s.isDone() {
+	// Fast path: the exact policy session is already live.
+	if s := m.liveSession(id); s != nil {
 		s.Touch()
-		m.mu.Unlock()
 		if err := waitReady(ctx, s); err != nil {
 			return nil, err
 		}
 		return s, nil
 	}
-	m.mu.Unlock()
 
 	in := m.input(src)
 
-	// Probe + decide before committing to a session.
+	// Probe + decide before committing to a session. The probe result is the
+	// file's own media info and is cached per source, so a policy switch neither
+	// reruns ffprobe nor reuses any policy-derived conclusion: Decide runs here
+	// with the current mode.
 	mi, err := m.inspect(ctx, src)
 	if err != nil {
 		return nil, fmt.Errorf("probe failed: %w", err)
@@ -165,15 +230,64 @@ func (m *Manager) EnsureSession(ctx context.Context, src Source) (*session, erro
 	log.Printf("transcode %q: %s (codec v=%s a=%s/%dch, surround=%s)",
 		src.Label(), plan.Reason, mi.VideoCodec, mi.AudioCodec, mi.AudioChans, surround)
 
+	// Serialize creation/replacement so concurrent plays can't race two
+	// sessions for one source into the index.
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+
+	// A concurrent caller may have just created the very session we want.
+	if s := m.liveSession(id); s != nil {
+		s.Touch()
+		if err := waitReady(ctx, s); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+
+	// Detach every session this source currently owns. Normally there is at
+	// most one (the previous policy's id); the map/index invariant also covers
+	// a dead same-id leftover. Detach under m.mu, then stop outside the lock:
+	// stop() waits for process exit and deletes directories, which must not
+	// block HLS lookups or other sources' sessions.
+	var replaced []*session
+	m.mu.Lock()
+	if curID, ok := m.sourceCur[srcKey]; ok {
+		if old := m.sessions[curID]; old != nil {
+			replaced = append(replaced, old)
+			delete(m.sessions, curID)
+		}
+		delete(m.sourceCur, srcKey)
+	}
+	if dead := m.sessions[id]; dead != nil {
+		replaced = append(replaced, dead)
+		delete(m.sessions, id)
+	}
+	m.mu.Unlock()
+
+	for _, old := range replaced {
+		if old.ID == id && old.isDone() {
+			log.Printf("transcode %q: cleaning up finished session %s", src.Label(), old.ID)
+		} else {
+			log.Printf("transcode %q: policy/stream replaced — stopping old session %s", src.Label(), old.ID)
+		}
+		old.stop()
+	}
+
 	dir := filepath.Join(m.workDir, id)
+	// A same-id directory can only survive from a crashed/abandoned run;
+	// start ffmpeg from a clean directory so stale higher-numbered segments
+	// from an earlier attempt can't linger in the new playlist's folder.
+	if err := os.RemoveAll(dir); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 
 	sctx, cancel := context.WithCancel(context.Background())
 	s := &session{
-		ID: id, SrcPath: src.Label(), Dir: dir, Plan: plan,
-		cancel: cancel, logTail: newRing(60), lastAccess: nowFn(),
+		ID: id, SrcKey: srcKey, SrcPath: src.Label(), Dir: dir, Plan: plan,
+		cancel: cancel, doneCh: make(chan struct{}), logTail: newRing(60), lastAccess: nowFn(),
 	}
 
 	args := m.caps.buildArgs(in, plan, dir)
@@ -184,12 +298,14 @@ func (m *Manager) EnsureSession(ctx context.Context, src Source) (*session, erro
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
 		cancel()
+		close(s.doneCh)
 		os.RemoveAll(dir)
 		return nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
 	go drain(stderr, s)
 	go func() {
 		err := cmd.Wait()
+		close(s.doneCh)
 		s.mu.Lock()
 		s.done, s.exitErr = true, err
 		s.mu.Unlock()
@@ -197,12 +313,45 @@ func (m *Manager) EnsureSession(ctx context.Context, src Source) (*session, erro
 
 	m.mu.Lock()
 	m.sessions[id] = s
+	m.sourceCur[srcKey] = id
 	m.mu.Unlock()
 
 	if err := waitReady(ctx, s); err != nil {
+		// The play failed (ffmpeg exited early or the caller gave up): drop
+		// the session so its process/dir don't leak and a retry starts fresh.
+		m.dropSession(s)
 		return nil, err
 	}
 	return s, nil
+}
+
+// liveSession returns the live (not finished) session with id, or nil.
+func (m *Manager) liveSession(id string) *session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[id]
+	if !ok {
+		return nil
+	}
+	if s.isDone() {
+		return nil
+	}
+	return s
+}
+
+// dropSession unregisters s if it is still the mapped instance and stops it,
+// removing its directory. Used when a freshly started session fails to become
+// ready.
+func (m *Manager) dropSession(s *session) {
+	m.mu.Lock()
+	if cur, ok := m.sessions[s.ID]; ok && cur == s {
+		delete(m.sessions, s.ID)
+	}
+	if m.sourceCur[s.SrcKey] == s.ID {
+		delete(m.sourceCur, s.SrcKey)
+	}
+	m.mu.Unlock()
+	s.stop()
 }
 
 // Probe answers "what would /play do with this file?" without starting ffmpeg.
@@ -271,29 +420,52 @@ func waitReady(ctx context.Context, s *session) error {
 	}
 }
 
-// reap stops sessions that have gone idle.
+// reap stops sessions that have gone idle (or finished a while ago) and drops
+// expired probe entries.
 func (m *Manager) reap() {
-	t := time.NewTicker(15 * time.Second)
-	for range t.C {
-		now := nowFn()
-		m.mu.Lock()
-		for id, s := range m.sessions {
-			s.mu.Lock()
-			idle := now.Sub(s.lastAccess) > idleTimeout
-			done := s.done
-			s.mu.Unlock()
-			if idle || (done && now.Sub(s.lastAccess) > 10*time.Second) {
-				log.Printf("reap session %s (%s)", id, s.SrcPath)
-				s.stop()
-				delete(m.sessions, id)
+	t := time.NewTicker(reapInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-t.C:
+			m.reapOnce(nowFn())
+		}
+	}
+}
+
+// reapOnce performs one sweep at time now. It is split out from reap so tests
+// can drive the sweep with a controlled clock. Sessions are detached and
+// deleted from the maps under m.mu, then stopped (process kill + directory
+// removal) outside the lock.
+func (m *Manager) reapOnce(now time.Time) {
+	m.mu.Lock()
+	var dead []*session
+	for id, s := range m.sessions {
+		s.mu.Lock()
+		last := s.lastAccess
+		done := s.done
+		s.mu.Unlock()
+		idle := now.Sub(last) > idleTimeout
+		if idle || (done && now.Sub(last) > 10*time.Second) {
+			dead = append(dead, s)
+			delete(m.sessions, id)
+			if s.SrcKey != "" && m.sourceCur[s.SrcKey] == id {
+				delete(m.sourceCur, s.SrcKey)
 			}
 		}
-		for key, p := range m.probes {
-			if now.Sub(p.at) >= probeTTL {
-				delete(m.probes, key)
-			}
+	}
+	for key, p := range m.probes {
+		if now.Sub(p.at) >= probeTTL {
+			delete(m.probes, key)
 		}
-		m.mu.Unlock()
+	}
+	m.mu.Unlock()
+
+	for _, s := range dead {
+		log.Printf("reap session %s (%s)", s.ID, s.SrcPath)
+		s.stop()
 	}
 }
 

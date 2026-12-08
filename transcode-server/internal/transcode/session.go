@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,19 +16,27 @@ import (
 // A session is one running ffmpeg producing an HLS stream for one source file.
 // Segments land in Dir; index.m3u8 is the playlist AVPlay loads.
 type session struct {
-	ID       string
-	SrcPath  string // source label (SMB path or relay URL), for logs
-	Dir      string
-	Plan     Plan
-	cmd      *exec.Cmd
-	cancel   context.CancelFunc
-	logTail  *ring
+	ID      string
+	SrcKey  string // Source.key() this session belongs to (policy-independent)
+	SrcPath string // source label (SMB path or relay URL), for logs
+	Dir     string
+	Plan    Plan
+	cmd     *exec.Cmd
+	cancel  context.CancelFunc
+	doneCh  chan struct{} // closed once the ffmpeg Wait goroutine has returned
+	logTail *ring
 
 	mu         sync.Mutex
 	lastAccess time.Time
 	done       bool
 	exitErr    error
 }
+
+// stopWait bounds how long stop() waits for the encoder process to actually
+// exit before it removes the working directory. Cancellation kills ffmpeg
+// (CommandContext sends SIGKILL/TerminateProcess), so exit is normally
+// immediate; the bound only covers a wedged process.
+const stopWait = 5 * time.Second
 
 // Touch records activity so the idle reaper leaves the session alive.
 func (s *session) Touch() {
@@ -47,13 +56,42 @@ func (s *session) ready() bool {
 	return len(segs) > 0
 }
 
-// stop kills ffmpeg and removes the working directory.
+// stop terminates ffmpeg and removes the working directory. It waits for the
+// process to be reaped first: on Windows an open segment file cannot be
+// deleted while ffmpeg still has it open, and deleting before exit would
+// leave residue behind after every policy switch. The directory removal is
+// retried to ride out brief handle release / antivirus scans.
 func (s *session) stop() {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	if s.Dir != "" {
-		os.RemoveAll(s.Dir)
+	if s.doneCh != nil {
+		select {
+		case <-s.doneCh:
+		case <-time.After(stopWait):
+		}
+	}
+	s.removeDir()
+}
+
+// removeDir deletes the session's segment directory, retrying for a short
+// window so files still being released by the just-killed encoder (or scanned
+// by Defender on Windows) don't survive as orphaned temp directories.
+func (s *session) removeDir() {
+	if s.Dir == "" {
+		return
+	}
+	for i := 0; i < 10; i++ {
+		if err := os.RemoveAll(s.Dir); err == nil {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	// Last attempt; a failure here is logged by the caller's context. The
+	// next Manager start sweeps the whole work dir (NewManager), so residue
+	// never accumulates across restarts.
+	if err := os.RemoveAll(s.Dir); err != nil {
+		log.Printf("transcode session %s: could not remove %s: %v", s.ID, s.Dir, err)
 	}
 }
 

@@ -179,6 +179,17 @@ var TranscodeServer = (function () {
         } catch (e) { finish(e); }
     }
 
+    /* clearProbeCache drops this app session's cached /api/probe *decisions*.
+     * The server's probe cache stores only the file's codec/channels, which are
+     * policy-independent; the answer cached here is the routing verdict
+     * (direct play vs through the server), which depends on the live surround
+     * policy. A successful surround switch must invalidate it so the next
+     * playback re-asks the box and routes the same file under the new policy
+     * instead of reusing the old verdict. */
+    function clearProbeCache() {
+        probeCache = {}; probeMissing = false;
+    }
+
     /* Start (or re-key) the service's LAN listener. cb(relay|null) — null means
      * "play this file the normal way", never an error the user has to act on:
      * a relay that won't come up should cost surround, not playback.
@@ -940,6 +951,9 @@ var TranscodeServer = (function () {
             window.VlcApp.openPicker(I18n.t('srv.surround'), surroundOptions(), current, function (val) {
                 patchServerConfig({ surround: val }, function (err) {
                     if (err) { toast(I18n.t('srv.changeFailed', err.message)); return; }
+                    // The policy changed: the cached smart-routing verdict for
+                    // every file was computed under the old surround mode.
+                    clearProbeCache();
                     paintSurround();
                     toast(val === 'off' ? I18n.t('srv.surroundOff')
                                         : I18n.t('srv.surroundOn', SURROUND_FORMATS[val] || val));
@@ -1044,7 +1058,8 @@ var TranscodeServer = (function () {
         resolvePlaybackUri: resolvePlaybackUri, markDirectFailed: markDirectFailed,
         findServers: findServers, connectTo: connectTo,
         adoptShare: adoptShare, pushShare: pushShare,
-        loadServerConfig: loadServerConfig, patchServerConfig: patchServerConfig
+        loadServerConfig: loadServerConfig, patchServerConfig: patchServerConfig,
+        clearProbeCache: clearProbeCache
     };
 })();
 
